@@ -1158,9 +1158,9 @@ extension ASRBenchmark {
                 --output <file>           Output JSON file path (default: asr_benchmark_results.json)
                 --model-version <version> ASR model version to use: v2, v3, tdt-ctc-110m, fluid-mini, fluid-pico or fluid-pro (default: v3)
                 --model-dir <path>      Extracted local model folder (required for Mini/Pico/Pro)
-                Mini/Pico packs: https://models.fluidvoice.app/parakeet/fluid-mini/1.0.0/fluid-parakeet-mini-coreml.tar
-                                https://models.fluidvoice.app/parakeet/fluid-pico/1.0.0/fluid-parakeet-pico-coreml.tar
-                Pro pack: not hosted yet; install fluid-parakeet-pro-coreml in the FluidAudio models folder or pass --model-dir
+                Packs: https://models.fluidvoice.com/parakeet/fluid-mini/1.1.1/fluid-parakeet-mini-coreml.tar
+                       https://models.fluidvoice.com/parakeet/fluid-pico/1.1.1/fluid-parakeet-pico-coreml.tar
+                       https://models.fluidvoice.com/parakeet/fluid-pro/1.0.1/fluid-parakeet-pro-coreml.tar
                 --debug                   Enable debug logging
                 --auto-download           Automatically download LibriSpeech dataset (default)
                 --no-auto-download        Disable automatic dataset download
