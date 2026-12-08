@@ -89,6 +89,12 @@ final public class AudioConverter {
     ///   - url: URL of the audio file to read
     /// - Returns: Float array at target sample rate mono
     public func resampleAudioFile(_ url: URL) throws -> [Float] {
+        try autoreleasepool { try self.readAndResample(url) }
+    }
+
+    /// AVFoundation hands back autoreleased file and buffer objects; the pool above frees them per file, which a
+    /// loop over many files in a Swift task (no run loop to drain them) otherwise keeps until the task ends.
+    private func readAndResample(_ url: URL) throws -> [Float] {
         let audioFile = try AVAudioFile(forReading: url)
         let format = audioFile.processingFormat
         let chunkSize = max(4096, Int(format.sampleRate))

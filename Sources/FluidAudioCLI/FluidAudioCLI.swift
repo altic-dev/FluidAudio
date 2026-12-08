@@ -69,6 +69,25 @@ struct FluidAudioCLI {
             await Qwen3AsrBenchmark.runCLI(arguments: Array(arguments.dropFirst(2)))
         case "qwen3-transcribe":
             await Qwen3TranscribeCommand.run(arguments: Array(arguments.dropFirst(2)))
+        case "merge-windows":
+            if #available(macOS 15, *) {
+                await MergeWindowsCommand.run(arguments: Array(arguments.dropFirst(2)))
+            } else {
+                cliLogger.error("merge-windows requires macOS 15 or later")
+                exitWithPeakMemory(1)
+            }
+        case "cohere-v2-transcribe", "cohere-v2-benchmark", "cohere-v2-parity", "cohere-v2-stream":
+            guard #available(macOS 15, *) else {
+                cliLogger.error("\(command) requires macOS 15 or later")
+                exitWithPeakMemory(1)
+            }
+            let rest = Array(arguments.dropFirst(2))
+            switch command {
+            case "cohere-v2-transcribe": await CohereV2TranscribeCommand.run(arguments: rest)
+            case "cohere-v2-benchmark": await CohereV2BenchmarkCommand.run(arguments: rest)
+            case "cohere-v2-stream": await CohereV2StreamCommand.run(arguments: rest)
+            default: await CohereV2ParityCommand.run(arguments: rest)
+            }
         case "granite-transcribe":
             await GraniteTranscribeCommand.run(arguments: Array(arguments.dropFirst(2)))
         case "g2p-benchmark":
@@ -118,6 +137,11 @@ struct FluidAudioCLI {
                 qwen3-benchmark         Run Qwen3 ASR benchmark
                 qwen3-transcribe        Transcribe using Qwen3 ASR
                 granite-transcribe      Transcribe using Granite NAR CoreML
+                cohere-v2-transcribe    Transcribe using Cohere ASR v2 (2B or nano, any length, word times)
+                cohere-v2-benchmark     Run Cohere ASR v2 on FLEURS or LibriSpeech (WER, CER, RTFx, memory)
+                cohere-v2-parity        Run Cohere ASR v2 on parity clips and long files for the PyTorch checks
+                cohere-v2-stream        Live Cohere ASR v2 on files: partial delay, final delay, changed words
+                merge-windows           Merge timed window transcripts of long audio by word times
                 g2p-benchmark           Run multilingual G2P benchmark
                 nemotron-benchmark      Run Nemotron 0.6B streaming ASR benchmark
                 nemotron-commonvoice-benchmark

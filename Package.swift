@@ -58,6 +58,10 @@ let package = Package(
             name: "FluidAudioTests",
             dependencies: [
                 "FluidAudio",
+            ],
+            resources: [
+                .copy("ASR/LongAudio/cases.jsonl"),
+                .copy("ASR/CohereV2/aligner_cases.json"),
             ]
         ),
     ],
