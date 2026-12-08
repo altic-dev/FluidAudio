@@ -628,8 +628,10 @@ final class CohereV2WindowRunner {
         switch array.dataType {
         case .float32:
             return gather(Float.self) { $0 }
+        #if arch(arm64)
         case .float16:
             return gather(Float16.self) { Float($0) }
+        #endif
         default:
             throw CohereV2Error.predictionFailed("unexpected output type \(array.dataType.rawValue)")
         }
@@ -830,6 +832,7 @@ final class CohereV2WindowRunner {
                     body(UnsafeBufferPointer(rebasing: pointer[rowOffset(row)..<rowOffset(row) + rowLength]))
                 }
             }
+        #if arch(arm64)
         case .float16:
             var widened = [Float](repeating: 0, count: rowLength)
             array.withUnsafeBufferPointer(ofType: Float16.self) { pointer in
@@ -841,6 +844,7 @@ final class CohereV2WindowRunner {
                     widened.withUnsafeBufferPointer(body)
                 }
             }
+        #endif
         default:
             throw CohereV2Error.predictionFailed("unexpected output type \(array.dataType.rawValue)")
         }

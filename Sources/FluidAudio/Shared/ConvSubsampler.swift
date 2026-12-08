@@ -177,7 +177,11 @@ public final class ConvSubsampler: Sendable {
                                         let f0 = 2 * bin + dx - 1
                                         var value: Float = 0
                                         if t0 >= 0, t0 < inputFrames, f0 >= 0, f0 < mels {
+                                            #if arch(arm64)
                                             value = Float(Float16(values[f0 * binStride + t0 * timeStride]))
+                                            #else
+                                            value = values[f0 * binStride + t0 * timeStride]
+                                            #endif
                                         }
                                         cols[start + dy * 3 + dx] = value
                                     }
@@ -333,6 +337,7 @@ public final class ConvSubsampler: Sendable {
     private static func store(
         _ values: [Float], rows: Int, width: Int, scale: Float, firstRow: Int, into output: MLMultiArray
     ) throws {
+        #if arch(arm64)
         try output.withUnsafeMutableBytes { raw, strides in
             let rowStride = strides[1], columnStride = strides[2]
             guard strides.count == 3, columnStride == 1, rowStride >= width,
@@ -350,5 +355,8 @@ public final class ConvSubsampler: Sendable {
                 }
             }
         }
+        #else
+        throw AsrModelsError.loadingFailed("Subsampler requires Apple Silicon")
+        #endif
     }
 }
