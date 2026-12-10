@@ -51,6 +51,15 @@ final class CohereV2WindowRunner {
     private let verifyBuffers: VerifyBuffers?
     /// The decoder's cross-attention inputs, for windows shorter than the decoder's encoder frames.
     private let crossBuffers: CrossBuffers
+    /// Output arrays for the encoder, subsampler, cross-KV and timing-head calls, one set per model and window length,
+    /// made from the first call's outputs and reused after it. Without them Core ML allocates new output buffers on every
+    /// call; on some macOS versions those IOSurfaces were never freed and piled up until the system ran out.
+    private var outputBackings: [BackingKey: MLPredictionOptions] = [:]
+
+    private struct BackingKey: Hashable {
+        let model: ObjectIdentifier
+        let frames: Int
+    }
 
     private struct CrossBuffers {
         let keys: MLMultiArray
@@ -187,8 +196,9 @@ final class CohereV2WindowRunner {
             throw CohereV2Error.invalidModel("word timing was not loaded")
         }
         let features = timing.features
-        let headsOut = try timingHeads.prediction(
-            from: MLDictionaryFeatureProvider(dictionary: [
+        let headsOut = try self.predict(
+            timingHeads, frames: timing.featureArray.shape[1].intValue,
+            MLDictionaryFeatureProvider(dictionary: [
                 "timestamp_hidden": try Self.feature("timestamp_hidden", timing.encoderOut),
                 "boundary_hidden": try Self.feature("boundary_hidden", timing.encoderOut),
                 "features": MLFeatureValue(multiArray: timing.featureArray),
@@ -258,8 +268,9 @@ final class CohereV2WindowRunner {
                 features: featureArray, mask: maskArray, window: window, validFeatureFrames: features.validFrames,
                 validEncoderFrames: validEncoderFrames)
             timings.encoder = lap()
-            let crossOut = try self.models.crossKV.prediction(
-                from: MLDictionaryFeatureProvider(dictionary: [
+            let crossOut = try self.predict(
+                self.models.crossKV, frames: window.melFrames,
+                MLDictionaryFeatureProvider(dictionary: [
                     "encoder_hidden": try Self.feature("encoder_hidden", encoderOut)
                 ]))
             let crossKeys = try self.decoderFrames(Self.array("cross_keys", crossOut), padded: \.keys)
@@ -299,8 +310,9 @@ final class CohereV2WindowRunner {
                 features: features, mask: mask, frames: window.encoderFrames, model: subsampler, chunk: chunk)
             last = try MLDictionaryFeatureProvider(dictionary: ["hidden_out": MLFeatureValue(multiArray: hidden)])
         } else {
-            last = try pieces.removeFirst().prediction(
-                from: MLDictionaryFeatureProvider(dictionary: [
+            last = try self.predict(
+                pieces.removeFirst(), frames: window.melFrames,
+                MLDictionaryFeatureProvider(dictionary: [
                     "features": MLFeatureValue(multiArray: features), "feature_mask": MLFeatureValue(multiArray: mask),
                 ]))
             guard !pieces.isEmpty else { return last }
@@ -311,8 +323,9 @@ final class CohereV2WindowRunner {
             for name in last.featureNames where name != "hidden_out" {
                 outputs[name] = last.featureValue(for: name)
             }
-            last = try piece.prediction(
-                from: MLDictionaryFeatureProvider(dictionary: [
+            last = try self.predict(
+                piece, frames: window.melFrames,
+                MLDictionaryFeatureProvider(dictionary: [
                     "hidden_in": try Self.feature("hidden_out", last),
                     "frame_mask": MLFeatureValue(multiArray: frameMask),
                 ]))
@@ -364,7 +377,7 @@ final class CohereV2WindowRunner {
                 }
             }
             try autoreleasepool {
-                let out = try Self.array("hidden_out", try model.prediction(from: inputs))
+                let out = try Self.array("hidden_out", try self.predict(model, frames: chunkMel, inputs))
                 if hidden == nil {
                     hidden = try MLMultiArray(
                         shape: [1, NSNumber(value: frames), out.shape[2]], dataType: out.dataType)
@@ -374,6 +387,26 @@ final class CohereV2WindowRunner {
             }
         }
         return hidden!
+    }
+
+    /// `model.prediction` writing into this runner's own output arrays for `model` at `frames` (the input length that
+    /// fixes the output shapes). The first call at a length allocates as usual and keeps arrays of the same shapes.
+    /// Outputs are valid until the next call of the same model at the same length.
+    private func predict(_ model: MLModel, frames: Int, _ inputs: MLFeatureProvider) throws -> MLFeatureProvider {
+        let key = BackingKey(model: ObjectIdentifier(model), frames: frames)
+        if let options = self.outputBackings[key] {
+            return try model.prediction(from: inputs, options: options)
+        }
+        let outputs = try model.prediction(from: inputs)
+        var backings: [String: Any] = [:]
+        for name in outputs.featureNames {
+            guard let array = outputs.featureValue(for: name)?.multiArrayValue else { continue }
+            backings[name] = try MLMultiArray(shape: array.shape, dataType: array.dataType)
+        }
+        let options = MLPredictionOptions()
+        options.outputBackings = backings
+        self.outputBackings[key] = options
+        return outputs
     }
 
     /// Cross-attention keys or values of a shorter window, zero-padded to the decoder's encoder frames (the cross mask
