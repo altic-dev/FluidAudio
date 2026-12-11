@@ -55,7 +55,7 @@ public actor CohereV2AsrManager {
     }
 
     let logger = AppLogger(category: "CohereV2AsrManager")
-    var runner: CohereV2WindowRunner?
+    var runner: (any CohereV2WindowRunning)?
     var stream: CohereV2Stream?
 
     public init() {}
@@ -75,7 +75,7 @@ public actor CohereV2AsrManager {
         self.runner = nil
         let models = try await CohereV2Models.load(
             from: directory, computeUnits: computeUnits, timing: timing, progress: progress)
-        self.runner = try CohereV2WindowRunner(models: models)
+        self.runner = try CohereV2WindowRunner<CohereV2CoreMLNetwork>(models: models)
         self.logger.info(
             "Loaded Cohere ASR v2 \(models.manifest.size) from \(directory.path), cache \(models.cacheLength) positions"
         )
@@ -130,7 +130,7 @@ public actor CohereV2AsrManager {
     /// Joins decoded windows (planned on `samples`) into one transcript, with retry windows over skipped speech.
     func joined(
         windows: [CohereV2WindowTranscript], samples: [Float], language: String, mode: CohereV2TranscriptMode,
-        options: Options, runner: CohereV2WindowRunner
+        options: Options, runner: any CohereV2WindowRunning
     ) throws -> CohereV2Transcription {
         let sampleRate = Double(runner.manifest.sampleRate)
         let timed = windows.map(Self.timedWindow(sampleRate: sampleRate))
@@ -178,7 +178,7 @@ public actor CohereV2AsrManager {
         return CohereV2Transcription(text: text, words: merged.words, windows: windows, retries: retries)
     }
 
-    static func windowPlan(_ options: Options, runner: CohereV2WindowRunner) -> LongAudioWindowPlanner.Options {
+    static func windowPlan(_ options: Options, runner: any CohereV2WindowRunning) -> LongAudioWindowPlanner.Options {
         var plan = options.windowPlan
         plan.sampleRate = runner.manifest.sampleRate
         plan.maxWindowSeconds = min(plan.maxWindowSeconds, runner.manifest.windowSeconds)
@@ -193,7 +193,7 @@ public actor CohereV2AsrManager {
         }
     }
 
-    func loadedRunner() throws -> CohereV2WindowRunner {
+    func loadedRunner() throws -> any CohereV2WindowRunning {
         guard let runner = self.runner else {
             throw CohereV2Error.predictionFailed("models are not loaded; call loadModels(from:) first")
         }

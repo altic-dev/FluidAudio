@@ -126,7 +126,7 @@ extension CohereV2AsrManager {
         self.stream = nil
     }
 
-    private func commitClosedWindows(_ stream: inout CohereV2Stream, runner: CohereV2WindowRunner) throws {
+    private func commitClosedWindows(_ stream: inout CohereV2Stream, runner: any CohereV2WindowRunning) throws {
         let plan = Self.windowPlan(stream.options, runner: runner)
         while let closed = LongAudioWindowPlanner.closedWindow(
             in: stream.samples, from: stream.openStart, options: plan)

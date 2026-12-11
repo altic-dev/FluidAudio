@@ -99,7 +99,7 @@ final class CohereV2ManifestTests: XCTestCase {
         for index in 0..<16 {
             target[index] = 9
         }
-        try CohereV2WindowRunner.copyPadded(source, into: target)
+        try CohereV2CoreMLNetwork.copyPadded(source, into: target)
         let values = (0..<16).map { target[$0].floatValue }
         XCTAssertEqual(values, [1, 2, 3, 0, 0, 0, 0, 0, 4, 5, 6, 0, 0, 0, 0, 0])
     }
