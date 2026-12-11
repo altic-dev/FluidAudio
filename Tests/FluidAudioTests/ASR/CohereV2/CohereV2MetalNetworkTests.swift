@@ -67,4 +67,12 @@ final class CohereV2MetalNetworkTests: XCTestCase {
             try CohereV2MetalNetwork.check(self.summary(heads: false), against: manifest, timing: true))
         XCTAssertNoThrow(try CohereV2MetalNetwork.check(self.summary(heads: false), against: manifest, timing: false))
     }
+
+    func testFrontEndTheKernelsDoNotSupportFails() throws {
+        XCTAssertNoThrow(try CohereV2MetalNetwork.checkHost(self.manifest()))
+        let eightyMels = try JSONDecoder().decode(
+            CohereV2Manifest.self,
+            from: Data(self.manifestJSON.replacingOccurrences(of: #""mels": 128"#, with: #""mels": 80"#).utf8))
+        XCTAssertThrowsError(try CohereV2MetalNetwork.checkHost(eightyMels))
+    }
 }

@@ -80,7 +80,9 @@ public final class GPU {
         let detected = GPUProfile.detect(device: device)
         self.profile = detected.profile
         self.gpuCoreCount = detected.coreCount
-        guard let url = Bundle.module.url(forResource: "Kernels", withExtension: "metal") else {
+        // The kernels' tile choices and Metal 4 tensor ops are tuned and tested on Apple9 GPUs (M3, A17) and later.
+        guard device.supportsFamily(.apple9) else { throw EngineError.unsupportedGPU(device.name) }
+        guard let url = KernelSource.url(named: "Kernels") else {
             throw EngineError.missingKernels
         }
         let options = try Self.metal4Options()
@@ -146,6 +148,7 @@ public enum EngineError: LocalizedError {
     case missingModel(String)
     case badModel(String)
     case outOfGPUMemory(Int)
+    case unsupportedGPU(String)
 
     public var errorDescription: String? {
         switch self {
@@ -154,7 +157,41 @@ public enum EngineError: LocalizedError {
         case .missingKernels: "Kernels.metal is missing from the bundle"
         case .missingModel(let path): "No exported model at \(path) (run tools/export.py)"
         case .outOfGPUMemory(let bytes): "Could not allocate \(bytes) bytes of GPU memory"
+        case .unsupportedGPU(let name): "Cohere on Metal needs an Apple M3, A17 or later GPU, not \(name)"
         case .badModel(let why): "Exported model is not usable: \(why)"
         }
+    }
+}
+
+/// Finds the kernel sources in this target's resource bundle without trapping: SwiftPM's generated `Bundle.module`
+/// stops the process when its bundle is not where it expects, and a missing kernel must fall back to another engine.
+enum KernelSource {
+    private final class Marker {}
+
+    static func url(named name: String) -> URL? {
+        let marker = Bundle(for: Marker.self)
+        let candidates = [
+            Bundle.main.resourceURL, Bundle.main.bundleURL, Bundle.main.executableURL?.deletingLastPathComponent(),
+            marker.resourceURL, marker.bundleURL, marker.bundleURL.deletingLastPathComponent(),
+        ]
+        var seen = Set<URL>()
+        for case let candidate? in candidates {
+            // Command line tools are often run through a link (`.build/release`); look in the real folder.
+            let directory = candidate.resolvingSymlinksInPath()
+            guard seen.insert(directory).inserted else { continue }
+            if directory.pathExtension == "bundle",
+                let direct = Bundle(url: directory)?.url(forResource: name, withExtension: "metal")
+            {
+                return direct
+            }
+            let contents =
+                (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+            for bundleURL in contents where bundleURL.lastPathComponent.hasSuffix("_CohereV2Metal.bundle") {
+                if let url = Bundle(url: bundleURL)?.url(forResource: name, withExtension: "metal") {
+                    return url
+                }
+            }
+        }
+        return nil
     }
 }

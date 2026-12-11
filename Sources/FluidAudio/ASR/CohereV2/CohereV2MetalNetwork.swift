@@ -1,3 +1,4 @@
+#if canImport(CohereV2Metal)
 import CohereV2Metal
 import Foundation
 import Metal
@@ -29,7 +30,8 @@ final class CohereV2MetalNetwork: CohereV2Network {
         }
         // Core ML feeds positions 0..<cacheLength and keeps the token predicted at the last one, so the Metal engine
         // holds one more token position than the cache.
-        let engine = try CohereMetalEngine(folder: folder, maxLen: manifest.decoder.cacheLength + 1)
+        try Self.checkHost(manifest)
+        let engine = try CohereMetalEngine(folder: folder, maxLen: manifest.decoder.cacheLength + 1, timing: timing)
         try Self.check(engine.summary, against: manifest, timing: timing)
         self.engine = engine
     }
@@ -42,6 +44,8 @@ final class CohereV2MetalNetwork: CohereV2Network {
         guard mels == 128, features.validFrames <= features.frames else {
             throw CohereV2Error.predictionFailed("features are \(features.frames) x \(mels), the kernels take 128 mels")
         }
+        // Any earlier window is invalid from here on, also if this encode fails part way: the GPU buffers change.
+        self.lastEncoded += 1
         let encoded = try features.values.withUnsafeBufferPointer { values in
             try self.engine.encode(features: values, frames: features.validFrames, timed: timed)
         }
@@ -50,7 +54,6 @@ final class CohereV2MetalNetwork: CohereV2Network {
             throw CohereV2Error.predictionFailed("Metal encoder failed: \(error.localizedDescription)")
         }
         timings.encoder = Date().timeIntervalSince(started)
-        self.lastEncoded += 1
         return Encoded(
             id: self.lastEncoded, encoderFrames: encoded.T3, melFrames: features.validFrames, timed: timed,
             commandBuffer: encoded.commandBuffer)
@@ -76,10 +79,13 @@ final class CohereV2MetalNetwork: CohereV2Network {
         let frames = window.encoderFrames
         let classes = logits.classes
         let ctc = logits.ctc
+        // The rows live in the engine's GPU buffer: the closure keeps the network (and so the buffer) alive and reads
+        // only while this window is still the one on the GPU.
         return CohereV2HeadLogits(
             ctcClasses: classes, boundary: boundary,
-            forEachCTCRow: { rows, body in
-                guard rows <= frames else {
+            forEachCTCRow: { [self] rows, body in
+                try self.checkCurrent(window)
+                guard (0...frames).contains(rows) else {
                     throw CohereV2Error.predictionFailed("asked for \(rows) CTC rows, the window has \(frames)")
                 }
                 for row in 0..<rows {
@@ -91,6 +97,15 @@ final class CohereV2MetalNetwork: CohereV2Network {
     private func checkCurrent(_ window: Encoded) throws {
         guard window.id == self.lastEncoded else {
             throw CohereV2Error.predictionFailed("a later window replaced this one on the GPU")
+        }
+    }
+
+    /// The host side the kernels are built for: 16 kHz audio, 10 ms hops, 128 mels, 8x subsampling, 35 s windows.
+    static func checkHost(_ manifest: CohereV2Manifest) throws {
+        guard manifest.sampleRate == 16_000, manifest.mel.hopLength == 160, manifest.mel.mels == 128,
+            manifest.subsamplingFactor == 8, manifest.windowSeconds <= 35
+        else {
+            throw CohereV2Error.invalidModel("the Metal kernels do not support this model's audio front end")
         }
     }
 
@@ -127,3 +142,4 @@ final class CohereV2MetalNetwork: CohereV2Network {
         }
     }
 }
+#endif

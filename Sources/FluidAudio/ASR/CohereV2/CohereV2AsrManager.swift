@@ -111,12 +111,13 @@ public actor CohereV2AsrManager {
                 from: directory, computeUnits: computeUnits, timing: timing, progress: progress)
             runner = try CohereV2WindowRunner<CohereV2CoreMLNetwork>(models: models)
         case .metal:
-            runner = try await Self.metalRunner(from: directory, timing: timing)
-            progress?(1)
+            runner = try await self.metalRunner(from: directory, timing: timing)
         }
-        // An unload or another load while this one awaited wins: this result is dropped.
+        // An unload, another load, or cancelling the caller while this one awaited wins: this result is dropped.
+        try Task.checkCancellation()
         guard generation == self.loadGeneration else { throw CancellationError() }
         self.runner = runner
+        if case .metal = engine { progress?(1) }
         self.logger.info(
             "Loaded Cohere ASR v2 \(runner.manifest.size) on \(engine) from \(directory.path), "
                 + "cache \(runner.manifest.decoder.cacheLength) positions")
@@ -128,16 +129,22 @@ public actor CohereV2AsrManager {
         self.stream = nil
     }
 
-    private static func metalRunner(from directory: URL, timing: Bool) async throws -> any CohereV2WindowRunning {
+    private func metalRunner(from directory: URL, timing: Bool) async throws -> any CohereV2WindowRunning {
+        #if canImport(CohereV2Metal)
         let manifest = try CohereV2Manifest.load(from: directory)
         let melFilters = try CohereV2FeatureExtractor.loadFilters(
             from: directory.appendingPathComponent(manifest.mel.filters))
         let vocabulary = try CohereV2Vocabulary.load(from: directory, manifest: manifest)
         let wordPieces = timing ? try await CohereV2WordPieces.load(from: directory, manifest: manifest) : nil
+        // Compiling the kernels takes seconds: skip it for a load that was already cancelled.
+        try Task.checkCancellation()
         let network = try CohereV2MetalNetwork(folder: directory, manifest: manifest, timing: timing)
         return try CohereV2WindowRunner(
             manifest: manifest, vocabulary: vocabulary, melFilters: melFilters, wordPieces: wordPieces,
             network: network)
+        #else
+        throw CohereV2Error.invalidModel("this build has no Metal engine")
+        #endif
     }
 
     /// Transcribes 16 kHz mono samples of any length.

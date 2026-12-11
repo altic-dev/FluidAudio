@@ -59,10 +59,31 @@ final class AlignmentHeads {
         else {
             throw EngineError.badModel("the word timestamp heads have a shape the kernels don't expect")
         }
+        guard align.classes > 0, align.blank >= 0, align.blank < align.classes,
+            (0..<model.config.encoder.layers).contains(align.ctc_layer),
+            (0..<model.config.encoder.layers).contains(align.boundary_layer), align.dilations.allSatisfy({ $0 > 0 })
+        else {
+            throw EngineError.badModel("the word timestamp heads' config is out of range")
+        }
+        let blockTensors = (0..<align.dilations.count).flatMap { i in
+            ["norm.w", "norm.b", "conv.w", "conv.b", "pw.w", "pw.b"].map { "align.wb.\(i).\($0)" }
+        }
+        let tensors =
+            [
+                "align.ctc.w", "align.ctc.b", "align.proj.enc.w", "align.proj.enc.b", "align.proj.sub",
+                "align.proj.mel.w",
+                "align.proj.mel.b", "align.cls.w", "align.cls.b",
+            ] + blockTensors
+        if let missing = tensors.first(where: { model.entries[$0] == nil }) {
+            throw EngineError.badModel("the word timestamp heads are incomplete: no \(missing)")
+        }
+        guard model.entries["align.ctc.w"]?.shape == [align.classes, model.config.encoder.dim] else {
+            throw EngineError.badModel("the word timestamp head's classifier has an unexpected shape")
+        }
         config = align
         self.model = model
         let device = gpu.device
-        guard let url = Bundle.module.url(forResource: "Alignment", withExtension: "metal") else {
+        guard let url = KernelSource.url(named: "Alignment") else {
             throw EngineError.missingKernels
         }
         let library = try device.makeLibrary(

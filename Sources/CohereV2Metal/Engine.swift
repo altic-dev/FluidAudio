@@ -53,7 +53,12 @@ public final class CohereMetalEngine {
     /// and reads 37% fewer bytes per token than int8.
     /// `rows`: rows per simdgroup in a role's matrix-vector product (tuning).
     /// `maxLen`: token positions (the prompt and every generated token, the last one never fed back).
-    public init(folder: URL, maxLen: Int, int4: Set<Role> = Set(Role.allCases), rows: [Role: Int] = [:]) throws {
+    /// `timing`: load the word timestamp heads (needed for `encode(timed: true)`).
+    public init(
+        folder: URL, maxLen: Int, timing: Bool, int4: Set<Role> = Set(Role.allCases), rows: [Role: Int] = [:]
+    )
+        throws
+    {
         gpu = try GPU()
         model = try Model(device: gpu.device, folder: folder)
         cfg = model.config
@@ -61,6 +66,9 @@ public final class CohereMetalEngine {
         maxT1 = (maxFrames - 1) / 2 + 1
         maxT2 = (maxT1 - 1) / 2 + 1
         maxT3 = (maxT2 - 1) / 2 + 1
+        guard maxLen >= 2, maxLen <= cfg.decoder.max_positions else {
+            throw EngineError.badModel("\(maxLen) token positions do not fit (2...\(cfg.decoder.max_positions))")
+        }
         self.maxLen = maxLen
         let D = cfg.encoder.dim
         let F = cfg.encoder.ffn
@@ -161,7 +169,7 @@ public final class CohereMetalEngine {
         }
         encCosSin = try ropeTablePacked(maxT3 + 8, D / cfg.encoder.heads, cfg.encoder.rope_theta)
         decCosSin = try ropeTablePacked(maxLen + 8, cfg.decoder.head_dim, cfg.decoder.rope_theta)
-        heads = model.entries["align.ctc.w"] == nil ? nil : try AlignmentHeads(gpu: gpu, model: model)
+        heads = timing ? try AlignmentHeads(gpu: gpu, model: model) : nil
         try warmPipelines()
         guard cfg.decoder.dim == 1024 else { throw EngineError.badModel("dec_next expects a decoder width of 1024") }
         guard cfg.prompts.values.allSatisfy({ $0.values.allSatisfy { $0.count <= CohereMetalEngine.maxRows } }) else {
@@ -531,11 +539,17 @@ public final class CohereMetalEngine {
 
     /// Greedy decoding over the window `encode` committed last (`T3` encoder frames) after `prompt`: positions
     /// `0..<maxLen - 1` are fed, the token predicted at each position from `prompt.count - 1` on is kept, and decoding
-    /// stops at the end token. Returns the generated tokens, the steps encoded, and whether positions ran out first.
+    /// stops at the end token. Returns the generated tokens, the positions fed, and whether positions ran out first.
     public func decode(prompt: [Int], T3: Int) throws -> (ids: [Int], steps: Int, hitCap: Bool) {
         guard !prompt.isEmpty, prompt.count <= CohereMetalEngine.maxRows, prompt.count < maxLen else {
             throw EngineError.badModel(
                 "a prompt of \(prompt.count) tokens does not fit (1...\(CohereMetalEngine.maxRows))")
+        }
+        guard prompt.allSatisfy({ (0..<cfg.decoder.vocab).contains($0) }) else {
+            throw EngineError.badModel("prompt \(prompt) has a token outside the vocabulary")
+        }
+        guard (1...maxT3).contains(T3) else {
+            throw EngineError.badModel("\(T3) encoder frames do not fit (1...\(maxT3))")
         }
         let tok = tokens.contents().assumingMemoryBound(to: Int32.self)
         for (i, id) in prompt.enumerated() { tok[i] = Int32(id) }
@@ -558,8 +572,14 @@ public final class CohereMetalEngine {
         initIndirectArgs(idle: false)
         var encodedSteps = 0
         var inflight: [MTLCommandBuffer] = [cb]
+        // Nothing may still write the decoder's buffers when this returns, also when it throws.
+        defer { for c in inflight { c.waitUntilCompleted() } }
         while encodedSteps < maxSteps && st[1] == 0 {
-            while inflight.count >= 2 { inflight.removeFirst().waitUntilCompleted() }
+            while inflight.count >= 2 {
+                let done = inflight.removeFirst()
+                done.waitUntilCompleted()
+                if let error = done.error { throw error }
+            }
             if st[1] != 0 { break }
             let n = min(8, maxSteps - encodedSteps)
             guard let cbStep = gpu.queue.makeCommandBuffer() else { throw EngineError.noGPU }
@@ -570,13 +590,19 @@ public final class CohereMetalEngine {
             inflight.append(cbStep)
             encodedSteps += n
         }
-        for c in inflight { c.waitUntilCompleted() }
-        if let error = cb.error ?? inflight.compactMap(\.error).first { throw error }
+        for c in inflight {
+            c.waitUntilCompleted()
+            if let error = c.error { throw error }
+        }
         let count = Int(st[0]) + 2
         var ids = (prompt.count..<min(count, maxLen)).map { Int(tok[$0]) }
-        let hitCap = st[1] == 0 && ids.count >= maxSteps
-        if !hitCap, ids.last == cfg.eos { ids.removeLast() }  // the end token itself is not part of the output
-        return (ids, encodedSteps, hitCap)
+        // The kernels stop both at the end token and when positions run out; the last token tells which. The end
+        // token itself is not output. Steps count positions fed, as Core ML's greedy decoder counts its calls.
+        let endedWithEOS = ids.last == cfg.eos
+        if endedWithEOS { ids.removeLast() }
+        let hitCap = !endedWithEOS && !ids.isEmpty
+        let steps = prompt.count + ids.count - (endedWithEOS ? 0 : 1)
+        return (ids, steps, hitCap)
     }
 
     /// The timing heads of the last window encoded with `timed`, once its command buffer completed: CTC logits
