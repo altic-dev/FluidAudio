@@ -20,7 +20,22 @@ public struct CohereV2Transcription: Sendable {
     }
 }
 
-/// Cohere ASR v2 (2B or nano; the size comes from the model folder) on Core ML.
+/// Where Cohere ASR v2 runs: Core ML (the Neural Engine or GPU, per the manifest or `computeUnits`), or the Metal
+/// kernels on the GPU.
+@available(macOS 15, iOS 18, *)
+public enum CohereV2Engine: Sendable, CustomStringConvertible {
+    case coreML(CohereV2ComputeUnits?)
+    case metal
+
+    public var description: String {
+        switch self {
+        case .coreML: "Core ML"
+        case .metal: "Metal"
+        }
+    }
+}
+
+/// Cohere ASR v2 (2B or nano; the size comes from the model folder) on Core ML or Metal.
 ///
 /// Audio up to the model's window (35 s) is one pass. Longer audio is cut into overlapping windows at quiet points
 /// (`LongAudioWindowPlanner`), each window's words are timed, and the windows are joined by word times
@@ -57,6 +72,8 @@ public actor CohereV2AsrManager {
     let logger = AppLogger(category: "CohereV2AsrManager")
     var runner: (any CohereV2WindowRunning)?
     var stream: CohereV2Stream?
+    /// Bumped by every load and unload, so a load that finishes after a newer load or an unload is dropped.
+    private var loadGeneration = 0
 
     public init() {}
 
@@ -72,17 +89,55 @@ public actor CohereV2AsrManager {
         from directory: URL, computeUnits: CohereV2ComputeUnits? = nil, timing: Bool = true,
         progress: (@Sendable (Double) -> Void)? = nil
     ) async throws {
+        try await self.loadModels(
+            from: directory, engine: .coreML(computeUnits), timing: timing, progress: progress)
+    }
+
+    /// Loads the model folder on `engine`. Both engines give the same calls and the same kinds of results; a folder
+    /// that cannot run on the engine (no export for it, a mismatched export, an OS without Metal 4) throws, and the
+    /// caller can load it on the other engine.
+    public func loadModels(
+        from directory: URL, engine: CohereV2Engine, timing: Bool = true,
+        progress: (@Sendable (Double) -> Void)? = nil
+    ) async throws {
+        self.loadGeneration += 1
+        let generation = self.loadGeneration
         self.runner = nil
-        let models = try await CohereV2Models.load(
-            from: directory, computeUnits: computeUnits, timing: timing, progress: progress)
-        self.runner = try CohereV2WindowRunner<CohereV2CoreMLNetwork>(models: models)
+        self.stream = nil
+        let runner: any CohereV2WindowRunning
+        switch engine {
+        case .coreML(let computeUnits):
+            let models = try await CohereV2Models.load(
+                from: directory, computeUnits: computeUnits, timing: timing, progress: progress)
+            runner = try CohereV2WindowRunner<CohereV2CoreMLNetwork>(models: models)
+        case .metal:
+            runner = try await Self.metalRunner(from: directory, timing: timing)
+            progress?(1)
+        }
+        // An unload or another load while this one awaited wins: this result is dropped.
+        guard generation == self.loadGeneration else { throw CancellationError() }
+        self.runner = runner
         self.logger.info(
-            "Loaded Cohere ASR v2 \(models.manifest.size) from \(directory.path), cache \(models.cacheLength) positions"
-        )
+            "Loaded Cohere ASR v2 \(runner.manifest.size) on \(engine) from \(directory.path), "
+                + "cache \(runner.manifest.decoder.cacheLength) positions")
     }
 
     public func unload() {
+        self.loadGeneration += 1
         self.runner = nil
+        self.stream = nil
+    }
+
+    private static func metalRunner(from directory: URL, timing: Bool) async throws -> any CohereV2WindowRunning {
+        let manifest = try CohereV2Manifest.load(from: directory)
+        let melFilters = try CohereV2FeatureExtractor.loadFilters(
+            from: directory.appendingPathComponent(manifest.mel.filters))
+        let vocabulary = try CohereV2Vocabulary.load(from: directory, manifest: manifest)
+        let wordPieces = timing ? try await CohereV2WordPieces.load(from: directory, manifest: manifest) : nil
+        let network = try CohereV2MetalNetwork(folder: directory, manifest: manifest, timing: timing)
+        return try CohereV2WindowRunner(
+            manifest: manifest, vocabulary: vocabulary, melFilters: melFilters, wordPieces: wordPieces,
+            network: network)
     }
 
     /// Transcribes 16 kHz mono samples of any length.

@@ -1,0 +1,129 @@
+import CohereV2Metal
+import Foundation
+import Metal
+
+/// The Metal network of Cohere ASR v2 (hand-written kernels, `CohereV2Metal`): the same calls as the Core ML network,
+/// on the GPU. Needs macOS 26 or iOS 26 (Metal 4) and an export with `weights.bin` and `index.json` next to the shared
+/// host files. Loading checks the export against the model folder's manifest, so a mismatched export fails to load
+/// instead of transcribing differently.
+@available(macOS 15, iOS 18, *)
+final class CohereV2MetalNetwork: CohereV2Network {
+    static let requiredFiles = ["weights.bin", "index.json"]
+
+    struct Encoded {
+        /// Which `encode` call this is: the engine holds one window at a time, so only the latest is valid.
+        let id: Int
+        let encoderFrames: Int
+        let melFrames: Int
+        let timed: Bool
+        let commandBuffer: MTLCommandBuffer
+    }
+
+    private let engine: CohereMetalEngine
+    private var lastEncoded = 0
+
+    init(folder: URL, manifest: CohereV2Manifest, timing: Bool) throws {
+        for name in Self.requiredFiles
+        where !FileManager.default.fileExists(atPath: folder.appendingPathComponent(name).path) {
+            throw CohereV2Error.missingFile(folder.appendingPathComponent(name).path)
+        }
+        // Core ML feeds positions 0..<cacheLength and keeps the token predicted at the last one, so the Metal engine
+        // holds one more token position than the cache.
+        let engine = try CohereMetalEngine(folder: folder, maxLen: manifest.decoder.cacheLength + 1)
+        try Self.check(engine.summary, against: manifest, timing: timing)
+        self.engine = engine
+    }
+
+    func encode(
+        _ features: CohereV2FeatureExtractor.Features, timed: Bool, timings: inout CohereV2WindowTranscript.Timings
+    ) throws -> Encoded {
+        let started = Date()
+        let mels = features.values.count / max(features.frames, 1)
+        guard mels == 128, features.validFrames <= features.frames else {
+            throw CohereV2Error.predictionFailed("features are \(features.frames) x \(mels), the kernels take 128 mels")
+        }
+        let encoded = try features.values.withUnsafeBufferPointer { values in
+            try self.engine.encode(features: values, frames: features.validFrames, timed: timed)
+        }
+        encoded.commandBuffer.waitUntilCompleted()
+        if let error = encoded.commandBuffer.error {
+            throw CohereV2Error.predictionFailed("Metal encoder failed: \(error.localizedDescription)")
+        }
+        timings.encoder = Date().timeIntervalSince(started)
+        self.lastEncoded += 1
+        return Encoded(
+            id: self.lastEncoded, encoderFrames: encoded.T3, melFrames: features.validFrames, timed: timed,
+            commandBuffer: encoded.commandBuffer)
+    }
+
+    func validEncoderFrames(_ window: Encoded) -> Int {
+        window.encoderFrames
+    }
+
+    func decode(_ window: Encoded, prompt: [Int], draft: [Int]) throws -> CohereV2Decoded {
+        try self.checkCurrent(window)
+        let decoded = try self.engine.decode(prompt: prompt, T3: window.encoderFrames)
+        return CohereV2Decoded(tokens: decoded.ids, capped: decoded.hitCap, steps: decoded.steps)
+    }
+
+    func timingHeads(_ window: Encoded) throws -> CohereV2HeadLogits {
+        try self.checkCurrent(window)
+        guard window.timed else {
+            throw CohereV2Error.predictionFailed("the window was encoded without word timing")
+        }
+        let logits = try self.engine.headLogits()
+        let boundary = Array(UnsafeBufferPointer(start: logits.boundary, count: window.melFrames * 2))
+        let frames = window.encoderFrames
+        let classes = logits.classes
+        let ctc = logits.ctc
+        return CohereV2HeadLogits(
+            ctcClasses: classes, boundary: boundary,
+            forEachCTCRow: { rows, body in
+                guard rows <= frames else {
+                    throw CohereV2Error.predictionFailed("asked for \(rows) CTC rows, the window has \(frames)")
+                }
+                for row in 0..<rows {
+                    body(UnsafeBufferPointer(start: ctc + row * classes, count: classes))
+                }
+            })
+    }
+
+    private func checkCurrent(_ window: Encoded) throws {
+        guard window.id == self.lastEncoded else {
+            throw CohereV2Error.predictionFailed("a later window replaced this one on the GPU")
+        }
+    }
+
+    /// The export must be the model the manifest describes: same shapes, end token, prompts and timing heads.
+    static func check(_ summary: CohereMetalModelSummary, against manifest: CohereV2Manifest, timing: Bool) throws {
+        let dec = manifest.decoder
+        var mismatches: [String] = []
+        func expect(_ name: String, _ metal: Int?, _ expected: Int) {
+            if metal != expected { mismatches.append("\(name) \(metal.map(String.init) ?? "none") vs \(expected)") }
+        }
+        expect("decoder layers", summary.decoderLayers, dec.layers)
+        expect("decoder heads", summary.decoderHeads, dec.heads)
+        expect("decoder kv heads", summary.decoderKVHeads, dec.kvHeads)
+        expect("decoder head dim", summary.decoderHeadDim, dec.headDim)
+        expect("vocabulary", summary.vocabSize, dec.vocabSize)
+        expect("end token", summary.eos, manifest.tokens.eos)
+        if timing {
+            expect("timestamp layer", summary.timestampLayer, manifest.timing.timestampLayer)
+            expect("boundary layer", summary.boundaryLayer, manifest.timing.boundaryLayer)
+            expect("CTC classes", summary.ctcClasses, manifest.timing.ctcClasses)
+            expect("CTC blank", summary.blank, manifest.timing.blank)
+        }
+        for (language, modes) in summary.prompts {
+            for (modeName, tokens) in modes {
+                guard let mode = CohereV2TranscriptMode(rawValue: modeName),
+                    let ours = try? manifest.promptTokens(language: language, mode: mode)
+                else { continue }
+                if ours != tokens { mismatches.append("prompt \(language)/\(modeName) \(tokens) vs \(ours)") }
+            }
+        }
+        guard mismatches.isEmpty else {
+            throw CohereV2Error.invalidModel(
+                "Metal export does not match the manifest: " + mismatches.joined(separator: "; "))
+        }
+    }
+}
