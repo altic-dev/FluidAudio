@@ -13,6 +13,8 @@ struct CohereV2CommandOptions {
     /// Compute units per piece name (`encoder`, `timing_heads`, `decoder`) over the model folder's defaults.
     var computeOverrides: [String: MLComputeUnits] = [:]
     var retryRounds = 2
+    /// `metal` runs the Metal kernels on a folder with a Metal export; `coreml` (the default) the Core ML pieces.
+    var metal = false
     var rest: [String] = []
 
     static let usage = """
@@ -25,6 +27,7 @@ struct CohereV2CommandOptions {
                                  compute_units, GPU where it names none)
             --encoder-compute, --heads-compute, --decoder-compute <gpu|cpu|ane|all>  One piece
             --no-retry           Do not decode gaps again (long audio)
+            --engine <coreml|metal>  Core ML pieces (default) or the Metal kernels (a folder with a Metal export)
         """
 
     static func parse(_ arguments: [String]) throws -> CohereV2CommandOptions {
@@ -62,6 +65,12 @@ struct CohereV2CommandOptions {
                     options.computeOverrides[piece] = unit
                 }
             case "--no-retry": options.retryRounds = 0
+            case "--engine":
+                let raw = try value()
+                guard raw == "coreml" || raw == "metal" else {
+                    throw CohereV2Error.invalidManifest("unknown engine \(raw)")
+                }
+                options.metal = raw == "metal"
             default: options.rest.append(arguments[index])
             }
             index += 1
@@ -88,7 +97,7 @@ struct CohereV2CommandOptions {
 
     func load(logger: AppLogger) async throws -> Loaded {
         let directory = self.resolvedModelDirectory
-        guard CohereV2Models.modelsExist(at: directory) else {
+        guard self.metal || CohereV2Models.modelsExist(at: directory) else {
             throw CohereV2Error.missingFile(directory.appendingPathComponent(CohereV2Manifest.fileName).path)
         }
         var units = try CohereV2ComputeUnits.defaults(for: CohereV2Manifest.load(from: directory))
@@ -98,7 +107,7 @@ struct CohereV2CommandOptions {
         let before = Self.footprintMegabytes()
         let start = Date()
         let manager = CohereV2AsrManager()
-        try await manager.loadModels(from: directory, computeUnits: units)
+        try await manager.loadModels(from: directory, engine: self.metal ? .metal : .coreML(units))
         let seconds = Date().timeIntervalSince(start)
         let after = Self.footprintMegabytes()
         print(

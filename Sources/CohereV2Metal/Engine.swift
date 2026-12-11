@@ -1397,3 +1397,18 @@ extension CohereMetalEngine {
             ctcClasses: heads?.config.classes, blank: heads?.config.blank)
     }
 }
+
+extension CohereMetalEngine {
+    /// Whether this device can run the kernels at all: built with the Metal 4 SDK, macOS 26 or iOS 26, an Apple9 GPU
+    /// (M3, A17) or later, and the kernel sources present. Cheap: it compiles nothing.
+    public static var isSupported: Bool {
+        #if compiler(>=6.2)
+        guard #available(macOS 26, iOS 26, *), let device = MTLCreateSystemDefaultDevice(),
+            device.supportsFamily(.apple9)
+        else { return false }
+        return KernelSource.url(named: "Kernels") != nil && KernelSource.url(named: "Alignment") != nil
+        #else
+        return false
+        #endif
+    }
+}

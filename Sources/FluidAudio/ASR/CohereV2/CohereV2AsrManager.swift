@@ -1,6 +1,10 @@
 @preconcurrency import CoreML
 import Foundation
 
+#if canImport(CohereV2Metal)
+import CohereV2Metal
+#endif
+
 /// The transcript of a recording of any length.
 @available(macOS 15, iOS 18, *)
 public struct CohereV2Transcription: Sendable {
@@ -33,6 +37,21 @@ public enum CohereV2Engine: Sendable, CustomStringConvertible {
         case .metal: "Metal"
         }
     }
+}
+
+@available(macOS 15, iOS 18, *)
+extension CohereV2Engine {
+    /// Whether the Metal engine can run on this device (OS, GPU and build); when false, `.metal` loads always fail.
+    public static var metalIsSupported: Bool {
+        #if canImport(CohereV2Metal)
+        CohereMetalEngine.isSupported
+        #else
+        false
+        #endif
+    }
+
+    /// Files a Metal model folder holds besides the shared host files.
+    public static let metalFiles = ["weights.bin", "index.json"]
 }
 
 /// Cohere ASR v2 (2B or nano; the size comes from the model folder) on Core ML or Metal.
