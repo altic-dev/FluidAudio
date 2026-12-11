@@ -38,12 +38,67 @@ public struct CohereV2WindowTranscript: Sendable, Codable {
     }
 }
 
+/// What one decode may do besides plain greedy decoding to the end token.
+struct CohereV2DecodeOptions: Equatable {
+    /// Never choose `prompt[0]` at the first generated position, and leave it out of that position's distribution.
+    /// The model writes it there to say a window holds no speech.
+    var speechOnly = false
+    /// Stop after this many generated tokens (`nil`: at the end token, or when the positions run out).
+    var maxTokens: Int? = nil
+    /// Fill `CohereV2Decoded.logProbs`.
+    var scored = false
+}
+
+/// The model answers "no speech" with the decoder start token at the first generated position. Real speech sometimes
+/// gets that answer too (FLEURS vi_vn_0071 and pt_br_0022 on Nano come back empty), so an answer the decoder is not
+/// near-certain of is checked: the first `tokens` tokens are decoded without the start token, and their transcript
+/// replaces the answer only when it is long and sure. Measured on both Nano engines (120 windows: misses, silent gaps
+/// in long real dictations, noise):
+/// - missed speech: p(no speech) 0.59-0.99; the forced decode runs past 16 tokens with a mean log-probability of
+///   -0.004 to -0.11.
+/// - silence and noise: p(no speech) mostly above 0.999; forced decodes either end early on a stock phrase
+///   ("Thank you.", "Yeah." with a mean up to -0.008) or run on with a mean of -0.24 or lower (lyrics, loops).
+enum CohereV2NoSpeechCheck {
+    /// Above this probability the "no speech" answer is kept unchecked.
+    static let maxNoSpeechProbability: Float = 0.999
+    static let tokens = 16
+    static let minMeanLogProb: Float = -0.15
+
+    /// `noSpeech` (a scored decode) checked as above, with `decode` decoding the same window after the same prompt.
+    /// The steps of every decode are counted.
+    static func check(
+        _ noSpeech: CohereV2Decoded, draft: [Int],
+        decode: (_ draft: [Int], _ options: CohereV2DecodeOptions) throws -> CohereV2Decoded
+    ) throws -> CohereV2Decoded {
+        guard let answer = noSpeech.logProbs.first, answer <= log(Self.maxNoSpeechProbability) else {
+            return noSpeech
+        }
+        let probe = try decode(draft, CohereV2DecodeOptions(speechOnly: true, maxTokens: Self.tokens, scored: true))
+        let steps = noSpeech.steps + probe.steps
+        guard !probe.ended, probe.tokens.count == Self.tokens,
+            probe.logProbs.reduce(0, +) / Float(probe.logProbs.count) >= Self.minMeanLogProb
+        else {
+            return CohereV2Decoded(
+                tokens: noSpeech.tokens, capped: noSpeech.capped, steps: steps, ended: noSpeech.ended,
+                logProbs: noSpeech.logProbs)
+        }
+        let full = try decode(probe.tokens, CohereV2DecodeOptions(speechOnly: true, scored: true))
+        return CohereV2Decoded(
+            tokens: full.tokens, capped: full.capped, steps: steps + full.steps, ended: full.ended,
+            logProbs: full.logProbs)
+    }
+}
+
 /// Greedy decoder output after the prompt, without the end token.
 struct CohereV2Decoded {
     let tokens: [Int]
     /// The decoder ran out of positions before the end token.
     let capped: Bool
     let steps: Int
+    /// The end token was predicted (false when `maxTokens` or the positions stopped decoding first).
+    let ended: Bool
+    /// With `scored`: the log-probability of each predicted token, `tokens` then the end token when `ended`.
+    let logProbs: [Float]
 }
 
 /// The timing heads' output for one window. CTC logits are read row by row: a 35 s window holds ~26 MB of them,
@@ -76,8 +131,11 @@ protocol CohereV2Network: AnyObject {
 
     /// Greedy decoding after `prompt`: positions `0..<cacheLength` are fed one after another, the token predicted at
     /// each position from `prompt.count - 1` on is appended, and decoding stops at the end token (`capped` when the
-    /// positions run out first). `draft` is a hint only: the tokens are the plain greedy result with or without it.
-    func decode(_ window: Encoded, prompt: [Int], draft: [Int]) throws -> CohereV2Decoded
+    /// positions run out first) or as `options` say. `draft` is a hint only: the tokens are the plain greedy result
+    /// with or without it.
+    func decode(
+        _ window: Encoded, prompt: [Int], draft: [Int], options: CohereV2DecodeOptions
+    ) throws -> CohereV2Decoded
 
     /// The CTC and word boundary heads of a window encoded with `timed`, run after `decode`.
     func timingHeads(_ window: Encoded) throws -> CohereV2HeadLogits
@@ -175,7 +233,12 @@ final class CohereV2WindowRunner<Network: CohereV2Network>: CohereV2WindowRunnin
         _ = lap()
         let validEncoderFrames = self.network.validEncoderFrames(encoded)
 
-        let generated = try self.network.decode(encoded, prompt: prompt, draft: draft)
+        var generated = try self.network.decode(encoded, prompt: prompt, draft: draft, options: .init(scored: true))
+        if generated.tokens.first == prompt[0], self.vocabulary.text(of: generated.tokens).isEmpty {
+            generated = try CohereV2NoSpeechCheck.check(generated, draft: draft) { draft, options in
+                try self.network.decode(encoded, prompt: prompt, draft: draft, options: options)
+            }
+        }
         timings.decoder = lap()
         timings.decoderSteps = generated.steps
 

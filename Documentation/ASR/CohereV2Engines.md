@@ -32,6 +32,7 @@ Shared, one copy (`CohereV2WindowPipeline`, today's `CohereV2WindowRunner` minus
 - window length check, prompt tokens (`manifest.promptTokens`), language and mode validation
 - log-mel features (`CohereV2FeatureExtractor`, CPU)
 - token ids to text (`CohereV2Vocabulary`)
+- the "no speech" check (`CohereV2NoSpeechCheck`, below)
 - speech frames from CTC logits (`speechFrameCenters`), word times (`CohereV2WordTimer`)
 - the `CohereV2WindowTranscript` it returns, timings
 - everything in `CohereV2AsrManager` (plan, merge, retries, streaming)
@@ -50,15 +51,17 @@ protocol CohereV2Network: AnyObject {
                 timings: inout CohereV2WindowTranscript.Timings) throws -> Encoded
     func validEncoderFrames(_ window: Encoded) -> Int
     /// Greedy decode after `prompt`: positions 0..<cacheLength are fed, the token predicted at every position from
-    /// `prompt.count - 1` on counts, decoding stops at the end token. `draft` is a hint only: the tokens must be
-    /// exactly the plain greedy result with or without it.
-    func decode(_ window: Encoded, prompt: [Int], draft: [Int]) throws -> CohereV2Decoded
+    /// `prompt.count - 1` on counts, decoding stops at the end token, or as `options` say (`speechOnly` bans
+    /// `prompt[0]` at the first generated position, `maxTokens` stops early, `scored` fills `logProbs`). `draft` is a
+    /// hint only: the tokens must be exactly the plain greedy result with or without it.
+    func decode(_ window: Encoded, prompt: [Int], draft: [Int], options: CohereV2DecodeOptions) throws
+        -> CohereV2Decoded
     /// The CTC and word-boundary heads for a window encoded with `timed`. Called after `decode`, and only when the
     /// window has text, as today.
     func timingHeads(_ window: Encoded) throws -> CohereV2HeadLogits
 }
 
-struct CohereV2Decoded { let tokens: [Int]; let capped: Bool; let steps: Int }
+struct CohereV2Decoded { let tokens: [Int]; let capped: Bool; let steps: Int; let ended: Bool; let logProbs: [Float] }
 
 /// Read row by row: a 35 s window has ~26 MB of CTC logits, which is never copied whole.
 struct CohereV2HeadLogits {
@@ -99,6 +102,30 @@ One manifest format (`cohere_v2.json`) for both, so the shared host files are th
   (same path as a model change).
 - Deleting the model deletes both folders.
 
+## "No speech" answers
+
+The model says a window holds no speech by writing the decoder start token (`prompt[0]`, 13764) as the first
+generated token, then the end token. Real speech sometimes gets that answer too: FLEURS `vi_vn_0071` comes back empty
+from Metal, from Core ML with `auto`, and from Cohere's own fp32 PyTorch reference; one 26.8 s dictation came back
+empty in the app. Banning the token everywhere (as `begin_suppress_tokens` does) is wrong: over silence and noise the
+decoder then writes made-up phrases ("Thank you.", "What?", "I mean, I'm not sure"). Loudness does not tell the two
+apart either (silent retry gaps reach -24 dBFS at the 95th percentile, quiet real speech -44 dBFS).
+
+Two numbers do, the same two Whisper uses (no-speech probability and transcript confidence), with thresholds measured
+on this model. Over 120 windows on both Nano engines (the missed clips, silent gaps in 12 long real dictations, synthetic
+noise):
+- missed speech: p(no speech) 0.59-0.99; decoded with the start token banned, it runs past 16 tokens with a mean
+  log-probability of -0.004 to -0.11.
+- silence and noise: p(no speech) mostly above 0.999. Forced, the decoder either ends early on a stock phrase
+  ("Thank you.", "Yeah.", the latter at -0.008 over steady room noise) or runs on with a mean of -0.24 or lower
+  (lyrics, loops).
+
+So when a window's text is empty and its first token is the start token, the shared runner (`CohereV2NoSpeechCheck`)
+keeps the answer if p(no speech) is above 0.999; otherwise it decodes 16 tokens with the token banned, and replaces the
+answer (decoded to the end) only if those 16 tokens did not end and their mean log-probability is at least -0.15. Both
+engines return per-token log-probabilities (Core ML on the CPU from the logits rows, Metal in the head's argmax kernels
+as a running softmax sum); they agree with Cohere's fp32 reference to about 0.05.
+
 ## Things that would break, and the rule that prevents each
 
 | Risk | Rule |
@@ -109,6 +136,7 @@ One manifest format (`cohere_v2.json`) for both, so the shared host files are th
 | Long audio joins differently | Engines only see one window; plan, merge, retries are shared |
 | Metal's own loop recovery and silence skip change behavior | Not ported; if wanted, added to the shared manager for both |
 | Off-by-one decode length cap | Contract above; Metal port follows Core ML's position rule |
+| Speech dropped as "no speech", or silence written as made-up words | Shared `CohereV2NoSpeechCheck` (above); both engines ban the token and score the same way |
 | Prompt longer than Metal's 8 prefill rows | Thrown `CohereV2Error`, never out-of-bounds |
 | Very short retry windows (T < 2) on Metal | Tested; same empty-window rule as Core ML |
 | Builds break on CI (Xcode 16 SDK has no Metal 4 symbols) | Metal 4 code inside `#if compiler(>=6.2)`; older SDKs build a stub that reports Metal unavailable |
@@ -131,7 +159,8 @@ One manifest format (`cohere_v2.json`) for both, so the shared host files are th
   and cohere-metal requires 15 / 18, which SwiftPM rejects for a dependency.
 - Their `Engine.transcribe`, long-audio split, CLI, beam search and compact model are not ported.
 - Changes to the port: take host features instead of audio, expose the timing heads' raw logits, take the prompt
-  and a position cap from the caller.
+  and a position cap from the caller, return each predicted token's log-probability (the head's argmax pairs carry
+  a softmax sum), and ban one token at the first generated position on request.
 
 ## Tests (run against both engines)
 

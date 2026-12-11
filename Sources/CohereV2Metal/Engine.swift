@@ -36,7 +36,8 @@ public final class CohereMetalEngine {
     let x, xn, h, qkv, ah, g, g2, enc: MTLBuffer
     let encCosSin, decCosSin: MTLBuffer
     // decoder buffers
-    let crossKV, crossKNW, xd, dqkv, dah, dq, dh, logits, cacheK, cacheV, tokens, state, indirectArgs: MTLBuffer
+    let crossKV, crossKNW, xd, dqkv, dah, dq, dh, logits, cacheK, cacheV: MTLBuffer
+    let tokens, logProbs, state, indirectArgs: MTLBuffer
     /// Decoder rows fed per step at most (Kernels.metal MAX_ROWS): the first step feeds the whole prompt.
     static let maxRows = 8
     // The decoder's matrices re-packed at load (see quantizeDecoder), when the bundle stores fp16 decoder weights.
@@ -149,10 +150,12 @@ public final class CohereMetalEngine {
         dah = try bp(R * DD * 2)
         dq = try bp(R * DD * 2)
         dh = try bp(R * cfg.decoder.ffn * 2)
-        logits = try bp(cfg.decoder.vocab * 4)
+        // The head writes one 12-byte argmax pair per row group (at most one per vocabulary row).
+        logits = try bp(cfg.decoder.vocab * 12)
         cacheK = try bp(L * cfg.decoder.kv_heads * maxLen * cfg.decoder.head_dim * 2)
         cacheV = try bp(L * cfg.decoder.kv_heads * maxLen * cfg.decoder.head_dim * 2)
         tokens = try b(maxLen * 4)
+        logProbs = try b(maxLen * 4)
         state = try b(32)
         indirectArgs = try b(16 * 12)
         func ropeTablePacked(_ positions: Int, _ headDim: Int, _ theta: Double) throws -> MTLBuffer {
@@ -539,8 +542,13 @@ public final class CohereMetalEngine {
 
     /// Greedy decoding over the window `encode` committed last (`T3` encoder frames) after `prompt`: positions
     /// `0..<maxLen - 1` are fed, the token predicted at each position from `prompt.count - 1` on is kept, and decoding
-    /// stops at the end token. Returns the generated tokens, the positions fed, and whether positions ran out first.
-    public func decode(prompt: [Int], T3: Int) throws -> (ids: [Int], steps: Int, hitCap: Bool) {
+    /// stops at the end token or after `maxNew` generated tokens. `firstBanned` is never chosen at the first generated
+    /// position and leaves that position's distribution. Returns the generated tokens (without the end token), the
+    /// log-probability of each predicted token (the end token's last when it was reached), the positions fed, whether
+    /// the end token was reached, and whether positions ran out first.
+    public func decode(prompt: [Int], T3: Int, firstBanned: Int? = nil, maxNew: Int? = nil) throws -> (
+        ids: [Int], logProbs: [Float], steps: Int, ended: Bool, hitCap: Bool
+    ) {
         guard !prompt.isEmpty, prompt.count <= CohereMetalEngine.maxRows, prompt.count < maxLen else {
             throw EngineError.badModel(
                 "a prompt of \(prompt.count) tokens does not fit (1...\(CohereMetalEngine.maxRows))")
@@ -551,14 +559,20 @@ public final class CohereMetalEngine {
         guard (1...maxT3).contains(T3) else {
             throw EngineError.badModel("\(T3) encoder frames do not fit (1...\(maxT3))")
         }
+        if let firstBanned, !(0..<cfg.decoder.vocab).contains(firstBanned) {
+            throw EngineError.badModel("banned token \(firstBanned) is outside the vocabulary")
+        }
+        if let maxNew, maxNew < 1 { throw EngineError.badModel("maxNew must be at least 1, not \(maxNew)") }
+        let limit = min(maxLen, prompt.count + (maxNew ?? maxLen))
         let tok = tokens.contents().assumingMemoryBound(to: Int32.self)
         for (i, id) in prompt.enumerated() { tok[i] = Int32(id) }
         let st = state.contents().assumingMemoryBound(to: Int32.self)
         st[0] = Int32(prompt.count - 1)
         st[1] = 0
         st[2] = Int32(prompt.count)
-        st[3] = Int32(maxLen)
+        st[3] = Int32(limit)
         st[4] = Int32(cfg.eos)
+        st[5] = Int32(firstBanned ?? -1)
 
         guard let cb = gpu.queue.makeCommandBuffer() else { throw EngineError.noGPU }
         let pass = try Pass(cb)
@@ -568,7 +582,7 @@ public final class CohereMetalEngine {
 
         // Decoder steps (the first feeds the whole prompt, each later one a token), pipelined in 8-step chunks so the
         // GPU stays fed with zero bubbles while reducing CB overhead and checking unified-memory `st[1]` between chunks.
-        let maxSteps = maxLen - prompt.count
+        let maxSteps = limit - prompt.count
         initIndirectArgs(idle: false)
         var encodedSteps = 0
         var inflight: [MTLCommandBuffer] = [cb]
@@ -594,15 +608,17 @@ public final class CohereMetalEngine {
             c.waitUntilCompleted()
             if let error = c.error { throw error }
         }
-        let count = Int(st[0]) + 2
-        var ids = (prompt.count..<min(count, maxLen)).map { Int(tok[$0]) }
+        let count = min(Int(st[0]) + 2, limit)
+        var ids = (prompt.count..<count).map { Int(tok[$0]) }
+        let lp = logProbs.contents().assumingMemoryBound(to: Float.self)
+        let scores = (prompt.count..<count).map { lp[$0] }
         // The kernels stop both at the end token and when positions run out; the last token tells which. The end
         // token itself is not output. Steps count positions fed, as Core ML's greedy decoder counts its calls.
-        let endedWithEOS = ids.last == cfg.eos
-        if endedWithEOS { ids.removeLast() }
-        let hitCap = !endedWithEOS && !ids.isEmpty
-        let steps = prompt.count + ids.count - (endedWithEOS ? 0 : 1)
-        return (ids, steps, hitCap)
+        let ended = ids.last == cfg.eos
+        if ended { ids.removeLast() }
+        let hitCap = !ended && !ids.isEmpty && limit == maxLen
+        let steps = prompt.count + ids.count - (ended ? 0 : 1)
+        return (ids, scores, steps, ended, hitCap)
     }
 
     /// The timing heads of the last window encoded with `timed`, once its command buffer completed: CTC logits
@@ -1292,6 +1308,7 @@ public final class CohereMetalEngine {
             bound.bind(e, xd, offset: 0, index: 5)
             bound.bind(e, indirectArgs, offset: 0, index: 6)
             bound.bytes(e, &numIndirect, length: 4, index: 7)
+            bound.bind(e, logProbs, offset: 0, index: 8)
             if rows == 1 {
                 e.dispatchThreadgroups(
                     indirectBuffer: indirectArgs, indirectBufferOffset: 9 * 12,

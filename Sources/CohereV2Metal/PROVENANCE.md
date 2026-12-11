@@ -12,3 +12,5 @@ Changed for FluidAudio (see Documentation/ASR/CohereV2Engines.md):
 - removed: the GPU mel path's use in transcription, long-audio split, loop recovery, silence skip, the detokenizer,
   the Neural Engine encoder, beam search, calibration, the compact model and the CLI;
 - every Metal allocation and pipeline failure throws instead of trapping.
+- the decoder head's argmax pairs carry a softmax sum, so `decode` returns each predicted token's log-probability; it
+  can ban one token at the first generated position and stop after a number of tokens.

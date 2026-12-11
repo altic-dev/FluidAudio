@@ -101,12 +101,16 @@ final class CohereV2CoreMLNetwork: CohereV2Network {
         window.validEncoderFrames
     }
 
-    func decode(_ window: Encoded, prompt: [Int], draft: [Int]) throws -> CohereV2Decoded {
-        let generated = try self.greedyDecode(
+    func decode(
+        _ window: Encoded, prompt: [Int], draft: [Int], options: CohereV2DecodeOptions
+    ) throws -> CohereV2Decoded {
+        if let maxTokens = options.maxTokens, maxTokens < 1 {
+            throw CohereV2Error.predictionFailed("maxTokens must be at least 1, not \(maxTokens)")
+        }
+        return try self.greedyDecode(
             prompt: prompt, crossKeys: MLFeatureValue(multiArray: window.crossKeys),
             crossValues: MLFeatureValue(multiArray: window.crossValues),
-            validEncoderFrames: window.validEncoderFrames, draft: draft)
-        return CohereV2Decoded(tokens: generated.tokens, capped: generated.capped, steps: generated.steps)
+            validEncoderFrames: window.validEncoderFrames, draft: draft, options: options)
     }
 
     /// The timing heads' logits, valid until the next window of the same length runs them.
@@ -325,15 +329,54 @@ final class CohereV2CoreMLNetwork: CohereV2Network {
         return target
     }
 
+    /// The output so far: generated tokens after the prompt and, when scored, each predicted token's log-probability.
+    private struct Generated {
+        let promptCount: Int
+        let options: CohereV2DecodeOptions
+        var sequence: [Int]
+        var logProbs: [Float] = []
+        var steps = 0
+        var ended = false
+
+        init(prompt: [Int], options: CohereV2DecodeOptions) {
+            self.promptCount = prompt.count
+            self.options = options
+            self.sequence = prompt
+        }
+
+        /// The token never chosen when the next prediction is the first generated position `position + 1`.
+        func banned(predictingAt position: Int) -> Int? {
+            self.options.speechOnly && position == self.promptCount - 1 ? self.sequence[0] : nil
+        }
+
+        /// Appends a predicted token; true when decoding stops here (end token or `maxTokens`).
+        mutating func append(_ next: Pick, eos: Int) -> Bool {
+            if self.options.scored { self.logProbs.append(next.logProb) }
+            if next.token == eos {
+                self.ended = true
+                return true
+            }
+            self.sequence.append(next.token)
+            return self.sequence.count - self.promptCount >= (self.options.maxTokens ?? Int.max)
+        }
+
+        func result(capped: Bool) -> CohereV2Decoded {
+            CohereV2Decoded(
+                tokens: Array(self.sequence.dropFirst(self.promptCount)), capped: capped, steps: self.steps,
+                ended: self.ended, logProbs: self.logProbs)
+        }
+    }
+
     private func greedyDecode(
-        prompt: [Int], crossKeys: MLFeatureValue, crossValues: MLFeatureValue, validEncoderFrames: Int, draft: [Int]
-    ) throws -> (tokens: [Int], capped: Bool, steps: Int) {
+        prompt: [Int], crossKeys: MLFeatureValue, crossValues: MLFeatureValue, validEncoderFrames: Int, draft: [Int],
+        options: CohereV2DecodeOptions
+    ) throws -> CohereV2Decoded {
         if let verify = self.verifyBuffers, let verifier = self.models.decoderVerify,
             !draft.isEmpty || self.models.decoderStep == nil
         {
             return try self.draftedDecode(
                 prompt: prompt, draft: draft, crossKeys: crossKeys, crossValues: crossValues,
-                validEncoderFrames: validEncoderFrames, verify: verify, verifier: verifier)
+                validEncoderFrames: validEncoderFrames, verify: verify, verifier: verifier, options: options)
         }
         guard let decoderStep = self.models.decoderStep else {
             throw CohereV2Error.predictionFailed("no decoder step model and no verifier")
@@ -352,31 +395,29 @@ final class CohereV2CoreMLNetwork: CohereV2Network {
             "self_values": MLFeatureValue(multiArray: buffers.values), "cross_keys": crossKeys,
             "cross_values": crossValues, "cross_mask": MLFeatureValue(multiArray: buffers.crossMask),
         ])
-        var sequence = prompt
-        var steps = 0
-        var capped = true
+        var output = Generated(prompt: prompt, options: options)
         let eos = manifest.tokens.eos
         for at in 0..<cacheLength {
             buffers.token.withUnsafeMutableBufferPointer(ofType: Int32.self) { pointer, _ in
-                pointer[0] = Int32(sequence[at])
+                pointer[0] = Int32(output.sequence[at])
             }
             buffers.position.withUnsafeMutableBufferPointer(ofType: Int32.self) { pointer, _ in pointer[0] = Int32(at) }
-            let next: Int? = try autoreleasepool {
+            let next: Pick? = try autoreleasepool {
                 _ = try decoderStep.prediction(from: inputs, options: buffers.options)
                 try Self.writeRow(buffers.newKeys, into: buffers.keys, position: at)
                 try Self.writeRow(buffers.newValues, into: buffers.values, position: at)
                 guard at >= prompt.count - 1 else { return nil }
-                return try Self.argmax(buffers.logits, count: dec.vocabSize)
+                let banned = output.banned(predictingAt: at).map { (row: 0, token: $0) }
+                return try Self.pickRows(
+                    buffers.logits, rows: 1, count: dec.vocabSize, banned: banned, scored: options.scored)[0]
             }
-            steps += 1
+            output.steps += 1
             guard let next else { continue }
-            if next == eos {
-                capped = false
-                break
+            if output.append(next, eos: eos) {
+                return output.result(capped: false)
             }
-            sequence.append(next)
         }
-        return (Array(sequence.dropFirst(prompt.count)), capped, steps)
+        return output.result(capped: true)
     }
 
     /// Greedy decoding that checks `draft` in blocks: each verify call feeds the decided tokens not yet in the cache
@@ -386,8 +427,8 @@ final class CohereV2CoreMLNetwork: CohereV2Network {
     /// token per step; without one, every call is a block (the decided tokens, padded), clipped at the cache end.
     private func draftedDecode(
         prompt: [Int], draft: [Int], crossKeys: MLFeatureValue, crossValues: MLFeatureValue, validEncoderFrames: Int,
-        verify: VerifyBuffers, verifier: MLModel
-    ) throws -> (tokens: [Int], capped: Bool, steps: Int) {
+        verify: VerifyBuffers, verifier: MLModel, options: CohereV2DecodeOptions
+    ) throws -> CohereV2Decoded {
         let manifest = self.manifest
         let vocab = manifest.decoder.vocabSize
         let cacheLength = self.models.cacheLength
@@ -412,38 +453,38 @@ final class CohereV2CoreMLNetwork: CohereV2Network {
                 "tokens": MLFeatureValue(multiArray: verify.tokens),
                 "position": MLFeatureValue(multiArray: verify.position),
             ]) { first, _ in first })
-        var sequence = prompt
+        var output = Generated(prompt: prompt, options: options)
         var guesses = ArraySlice(draft)
         var cached = 0
-        var steps = 0
         while cached < cacheLength {
-            let decided = Array(sequence[cached...])
+            let decided = Array(output.sequence[cached...])
             let candidate = Array(
                 (decided + guesses.prefix(max(0, block - decided.count))).prefix(cacheLength - cached))
             if let decoderStep = self.models.decoderStep,
                 candidate.count < 2 || cached + block > cacheLength || guesses.isEmpty
             {
                 step.token.withUnsafeMutableBufferPointer(ofType: Int32.self) { pointer, _ in
-                    pointer[0] = Int32(sequence[cached])
+                    pointer[0] = Int32(output.sequence[cached])
                 }
                 step.position.withUnsafeMutableBufferPointer(ofType: Int32.self) { pointer, _ in
                     pointer[0] = Int32(cached)
                 }
-                let next: Int? = try autoreleasepool {
+                let next: Pick? = try autoreleasepool {
                     _ = try decoderStep.prediction(from: stepInputs, options: step.options)
                     try Self.writeRow(step.newKeys, into: step.keys, position: cached)
                     try Self.writeRow(step.newValues, into: step.values, position: cached)
-                    guard cached >= sequence.count - 1 else { return nil }
-                    return try Self.argmax(step.logits, count: vocab)
+                    guard cached >= output.sequence.count - 1 else { return nil }
+                    let banned = output.banned(predictingAt: cached).map { (row: 0, token: $0) }
+                    return try Self.pickRows(
+                        step.logits, rows: 1, count: vocab, banned: banned, scored: options.scored)[0]
                 }
-                steps += 1
+                output.steps += 1
                 cached += 1
                 guard let next else { continue }
-                if next == eos {
-                    return (Array(sequence.dropFirst(prompt.count)), false, steps)
+                if output.append(next, eos: eos) {
+                    return output.result(capped: false)
                 }
-                sequence.append(next)
-                if guesses.first == next {
+                if guesses.first == next.token {
                     guesses = guesses.dropFirst()
                 } else {
                     guesses = []
@@ -459,31 +500,38 @@ final class CohereV2CoreMLNetwork: CohereV2Network {
                 verify.position.withUnsafeMutableBufferPointer(ofType: Int32.self) { pointer, _ in
                     pointer[0] = Int32(cached)
                 }
-                let predictions: [Int] = try autoreleasepool {
+                let firstNew = output.sequence.count - 1 - cached
+                let predictions: [Pick] = try autoreleasepool {
                     _ = try verifier.prediction(from: verifyInputs, options: verify.options)
                     let rows = min(block, cacheLength - cached)
                     try Self.writeRows(verify.newKeys, into: step.keys, position: cached, rows: rows)
                     try Self.writeRows(verify.newValues, into: step.values, position: cached, rows: rows)
-                    return try Self.argmaxRows(verify.logits, rows: candidate.count, count: vocab)
+                    let banned = output.banned(predictingAt: prompt.count - 1).map {
+                        (row: prompt.count - 1 - cached, token: $0)
+                    }
+                    return try Self.pickRows(
+                        verify.logits, rows: candidate.count, count: vocab, banned: banned,
+                        scored: options.scored, scoredFrom: firstNew)
                 }
-                steps += 1
+                output.steps += 1
                 for (offset, predicted) in predictions.enumerated() {
                     let position = cached + offset
-                    if position + 1 < sequence.count {
+                    if position + 1 < output.sequence.count {
                         continue
                     }
-                    if offset + 1 < candidate.count && candidate[offset + 1] == predicted {
-                        sequence.append(predicted)
+                    if offset + 1 < candidate.count && candidate[offset + 1] == predicted.token {
+                        if output.append(predicted, eos: eos) {
+                            return output.result(capped: false)
+                        }
                         guesses = guesses.dropFirst()
                         continue
                     }
-                    if predicted == eos {
-                        return (Array(sequence.dropFirst(prompt.count)), false, steps)
+                    if output.append(predicted, eos: eos) {
+                        return output.result(capped: false)
                     }
-                    sequence.append(predicted)
                     if offset + 1 < candidate.count {
                         guesses = guesses.dropFirst()
-                        if guesses.first == predicted {
+                        if guesses.first == predicted.token {
                             guesses = guesses.dropFirst()
                         }
                     }
@@ -492,7 +540,7 @@ final class CohereV2CoreMLNetwork: CohereV2Network {
                 }
             }
         }
-        return (Array(sequence.dropFirst(prompt.count)), true, steps)
+        return output.result(capped: true)
     }
 
     // MARK: - Arrays
@@ -573,7 +621,19 @@ final class CohereV2CoreMLNetwork: CohereV2Network {
         }
     }
 
-    static func argmaxRows(_ array: MLMultiArray, rows: Int, count: Int) throws -> [Int] {
+    /// One predicted token and, when scored, its log-probability.
+    struct Pick: Equatable {
+        let token: Int
+        let logProb: Float
+    }
+
+    /// The argmax of each of the first `rows` float32 logits rows (the first `count` entries). `banned.token` is never
+    /// chosen in row `banned.row`, and leaves that row's distribution. With `scored`, rows from `scoredFrom` on also
+    /// get the chosen token's log-probability (0 elsewhere).
+    static func pickRows(
+        _ array: MLMultiArray, rows: Int, count: Int, banned: (row: Int, token: Int)? = nil, scored: Bool = false,
+        scoredFrom: Int = 0
+    ) throws -> [Pick] {
         let shape = array.shape.map(\.intValue)
         let strides = array.strides.map(\.intValue)
         guard array.dataType == .float32, shape.count >= 2, strides.last == 1, count > 0, shape[shape.count - 1] >= count,
@@ -581,19 +641,32 @@ final class CohereV2CoreMLNetwork: CohereV2Network {
         else {
             throw CohereV2Error.predictionFailed("logits \(shape) type \(array.dataType.rawValue) hold no \(rows) rows")
         }
+        if let banned, !(0..<count).contains(banned.token) {
+            throw CohereV2Error.predictionFailed("banned token \(banned.token) is outside the vocabulary")
+        }
         let rowStride = strides[strides.count - 2]
-        return array.withUnsafeBufferPointer(ofType: Float.self) { pointer in
+        var shifted = scored ? [Float](repeating: 0, count: count) : []
+        return array.withUnsafeMutableBufferPointer(ofType: Float.self) { pointer, _ in
             (0..<rows).map { row in
+                let logits = pointer.baseAddress! + row * rowStride
+                if let banned, banned.row == row {
+                    logits[banned.token] = -.infinity
+                }
                 var best: Float = 0
                 var index: vDSP_Length = 0
-                vDSP_maxvi(pointer.baseAddress! + row * rowStride, 1, &best, &index, vDSP_Length(count))
-                return Int(index)
+                vDSP_maxvi(logits, 1, &best, &index, vDSP_Length(count))
+                guard scored, row >= scoredFrom else { return Pick(token: Int(index), logProb: 0) }
+                var negativeBest = -best
+                var sum: Float = 0
+                shifted.withUnsafeMutableBufferPointer { values in
+                    vDSP_vsadd(logits, 1, &negativeBest, values.baseAddress!, 1, vDSP_Length(count))
+                    var length = Int32(count)
+                    vvexpf(values.baseAddress!, values.baseAddress!, &length)
+                    vDSP_sve(values.baseAddress!, 1, &sum, vDSP_Length(count))
+                }
+                return Pick(token: Int(index), logProb: -log(sum))
             }
         }
-    }
-
-    static func argmax(_ array: MLMultiArray, count: Int) throws -> Int {
-        try Self.argmaxRows(array, rows: 1, count: count)[0]
     }
 
     /// Zeroes `target` and copies `source` into its leading corner (same rank and element type, each axis of `source`

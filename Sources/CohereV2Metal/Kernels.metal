@@ -477,8 +477,12 @@ struct DecState {
     int promptLen;
     int maxLen;
     int eos;
-    int pad[3];
+    int firstBanned;  // token never chosen at the first generated position (-1: none)
+    int pad[2];
 };
+
+// The token the head may not choose at this step.
+inline int banned_token(device const DecState *st) { return st->pos == st->promptLen - 1 ? st->firstBanned : -1; }
 
 constant bool GATED [[function_constant(2)]];
 constant bool GATED_ = is_function_constant_defined(GATED) ? GATED : false;
@@ -579,10 +583,27 @@ struct GemvParams {
     float eps;    // NORM epsilon
 };
 
+// Running argmax of logits with their softmax sum: `sum` adds exp(logit - val) over every logit seen (0 for none).
 struct ArgmaxPair {
     float val;
     int idx;
+    float sum;
 };
+
+constant ArgmaxPair ARGMAX_NONE = { -INFINITY, 0x7FFFFFFF, 0.0f };
+
+inline ArgmaxPair argmax_merge(ArgmaxPair a, ArgmaxPair b)
+{
+    const float top = max(a.val, b.val);
+    const float sum = (a.sum > 0.0f ? a.sum * exp(a.val - top) : 0.0f) + (b.sum > 0.0f ? b.sum * exp(b.val - top) : 0.0f);
+    const bool second = b.val > a.val || (b.val == a.val && b.idx < a.idx);
+    return { second ? b.val : a.val, second ? b.idx : a.idx, sum };
+}
+
+inline ArgmaxPair argmax_shuffle_down(ArgmaxPair a, ushort off)
+{
+    return { simd_shuffle_down(a.val, off), simd_shuffle_down(a.idx, off), simd_shuffle_down(a.sum, off) };
+}
 
 template <int LANES>
 inline float lane_sum(float v)
@@ -598,39 +619,28 @@ inline float lane_sum(float v)
 template <int GV_ROWS, int NV, int LANES = 32>
 inline void gemv_store(thread float (&acc)[GV_ROWS][NV], thread float (&acc2)[GV_ROWS][NV], thread float (&ss)[NV],
                        device void *out, constant GemvParams &p, int M, int row0, uint lane, uint slane,
-                       uint sg, uint nsg, uint tg, threadgroup ArgmaxPair *tgArg, float invPre = -1.0f)
+                       uint sg, uint nsg, uint tg, threadgroup ArgmaxPair *tgArg, float invPre = -1.0f,
+                       int banned = -1)
 {
     if (EPI == EPI_ARGMAX) {
         const float inv = SKIP_INV_ ? 1.0f : ((invPre >= 0.0f) ? invPre : (NORM_ ? rsqrt(lane_sum<LANES>(ss[0]) / p.K + p.eps) : 1.0f));
-        float best = -INFINITY;
-        int bestIdx = 0x7FFFFFFF;
+        ArgmaxPair best = ARGMAX_NONE;
         for (int r = 0; r < GV_ROWS; ++r) {
             const float a = lane_sum<LANES>(acc[r][0]) * inv;
             const int n = row0 + r;
-            if (slane == 0 && n < p.N) {
-                if (a > best || (a == best && n < bestIdx)) { best = a; bestIdx = n; }
-            }
+            if (slane == 0 && n < p.N && n != banned) best = argmax_merge(best, { a, n, 1.0f });
         }
-        for (int off = 16; off >= LANES; off >>= 1) {
-            const float ov = simd_shuffle_down(best, off);
-            const int oi = simd_shuffle_down(bestIdx, off);
-            if (ov > best || (ov == best && oi < bestIdx)) { best = ov; bestIdx = oi; }
-        }
+        for (int off = 16; off >= LANES; off >>= 1) best = argmax_merge(best, argmax_shuffle_down(best, off));
         if (nsg == 1) {
-            if (lane == 0) ((device ArgmaxPair *)out)[tg] = { best, bestIdx };
+            if (lane == 0) ((device ArgmaxPair *)out)[tg] = best;
             return;
         }
-        if (lane == 0) tgArg[sg] = { best, bestIdx };
+        if (lane == 0) tgArg[sg] = best;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0) {
-            float v = lane < nsg ? tgArg[lane].val : -INFINITY;
-            int idx = lane < nsg ? tgArg[lane].idx : 0x7FFFFFFF;
-            for (int off = 4; off > 0; off >>= 1) {
-                const float ov = simd_shuffle_down(v, off);
-                const int oi = simd_shuffle_down(idx, off);
-                if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; }
-            }
-            if (lane == 0) ((device ArgmaxPair *)out)[tg] = { v, idx };
+            ArgmaxPair v = lane < nsg ? tgArg[lane] : ARGMAX_NONE;
+            for (int off = 4; off > 0; off >>= 1) v = argmax_merge(v, argmax_shuffle_down(v, off));
+            if (lane == 0) ((device ArgmaxPair *)out)[tg] = v;
         }
         return;
     }
@@ -761,7 +771,7 @@ kernel void gemv_q8(device const char *W [[buffer(0)]],
             }
         }
     }
-    gemv_store<GV_ROWS, NV>(acc, acc2, ss, out, p, M, row0, lane, lane, sg, nsg, tg, tgArg);
+    gemv_store<GV_ROWS, NV>(acc, acc2, ss, out, p, M, row0, lane, lane, sg, nsg, tg, tgArg, -1.0f, banned_token(st));
 }
 
 inline float q4_dot(uint4 w, thread const float4 *xv)
@@ -949,7 +959,8 @@ kernel void gemv_q4(device const uint4 *W [[buffer(0)]],
             for (int r = 0; r < GV_ROWS; ++r) { acc[r][0] = a[r]; acc2[r][0] = a2[r]; }
             ss[0] = ss0;
         }
-        gemv_store<GV_ROWS, NV, LANES>(acc, acc2, ss, out, p, M, row0, lane, slane, sg, nsg, tg, tgArg, invPre);
+        gemv_store<GV_ROWS, NV, LANES>(acc, acc2, ss, out, p, M, row0, lane, slane, sg, nsg, tg, tgArg, invPre,
+                                         banned_token(st));
     } else {
         for (int g = slane; g < G; g += LANES) {
             float4 nw[8];
@@ -995,7 +1006,8 @@ kernel void gemv_q4(device const uint4 *W [[buffer(0)]],
                 }
             }
         }
-        gemv_store<GV_ROWS, NV, LANES>(acc, acc2, ss, out, p, M, row0, lane, slane, sg, nsg, tg, tgArg);
+        gemv_store<GV_ROWS, NV, LANES>(acc, acc2, ss, out, p, M, row0, lane, slane, sg, nsg, tg, tgArg, -1.0f,
+                                         banned_token(st));
     }
 }
 
@@ -1983,40 +1995,28 @@ kernel void dec_next(device const ArgmaxPair *pairs [[buffer(0)]],
                      device float *x [[buffer(5)]],
                      device DispatchIndirectArgs *indirectArgs [[buffer(6)]],
                      constant int &numIndirect [[buffer(7)]],
+                     device float *logProbs [[buffer(8)]],
                      uint tid [[thread_position_in_threadgroup]],
                      uint lane [[thread_index_in_simdgroup]],
                      uint sg [[simdgroup_index_in_threadgroup]])
 {
     if (st->done) return;
-    threadgroup float bv[8];
-    threadgroup int bi[8];
+    threadgroup ArgmaxPair bests[8];
     threadgroup int next, finished = 0;
     const int pos = st->pos;
-    float best = -INFINITY;
-    int idx = 0x7FFFFFFF;
-    for (int i = tid; i < numPairs; i += 256) {
-        const ArgmaxPair ap = pairs[i];
-        if (ap.val > best || (ap.val == best && ap.idx < idx)) { best = ap.val; idx = ap.idx; }
-    }
-    for (int off = 16; off > 0; off >>= 1) {
-        const float ov = simd_shuffle_down(best, off);
-        const int oi = simd_shuffle_down(idx, off);
-        if (ov > best || (ov == best && oi < idx)) { best = ov; idx = oi; }
-    }
-    if (lane == 0) { bv[sg] = best; bi[sg] = idx; }
+    ArgmaxPair best = ARGMAX_NONE;
+    for (int i = tid; i < numPairs; i += 256) best = argmax_merge(best, pairs[i]);
+    for (int off = 16; off > 0; off >>= 1) best = argmax_merge(best, argmax_shuffle_down(best, off));
+    if (lane == 0) bests[sg] = best;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0) {
-        best = lane < 8 ? bv[lane] : -INFINITY;
-        idx = lane < 8 ? bi[lane] : 0x7FFFFFFF;
-        for (int off = 4; off > 0; off >>= 1) {
-            const float ov = simd_shuffle_down(best, off);
-            const int oi = simd_shuffle_down(idx, off);
-            if (ov > best || (ov == best && oi < idx)) { best = ov; idx = oi; }
-        }
+        best = lane < 8 ? bests[lane] : ARGMAX_NONE;
+        for (int off = 4; off > 0; off >>= 1) best = argmax_merge(best, argmax_shuffle_down(best, off));
         if (lane == 0) {
-            tokens[pos + 1] = idx;
-            next = idx;
-            finished = idx == st->eos || pos + 2 >= st->maxLen;
+            tokens[pos + 1] = best.idx;
+            logProbs[pos + 1] = -log(best.sum);
+            next = best.idx;
+            finished = best.idx == st->eos || pos + 2 >= st->maxLen;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);

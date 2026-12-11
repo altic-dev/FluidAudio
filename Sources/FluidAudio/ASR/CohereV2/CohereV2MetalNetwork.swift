@@ -63,10 +63,16 @@ final class CohereV2MetalNetwork: CohereV2Network {
         window.encoderFrames
     }
 
-    func decode(_ window: Encoded, prompt: [Int], draft: [Int]) throws -> CohereV2Decoded {
+    func decode(
+        _ window: Encoded, prompt: [Int], draft: [Int], options: CohereV2DecodeOptions
+    ) throws -> CohereV2Decoded {
         try self.checkCurrent(window)
-        let decoded = try self.engine.decode(prompt: prompt, T3: window.encoderFrames)
-        return CohereV2Decoded(tokens: decoded.ids, capped: decoded.hitCap, steps: decoded.steps)
+        let decoded = try self.engine.decode(
+            prompt: prompt, T3: window.encoderFrames, firstBanned: options.speechOnly ? prompt.first : nil,
+            maxNew: options.maxTokens)
+        return CohereV2Decoded(
+            tokens: decoded.ids, capped: decoded.hitCap, steps: decoded.steps, ended: decoded.ended,
+            logProbs: options.scored ? decoded.logProbs : [])
     }
 
     func timingHeads(_ window: Encoded) throws -> CohereV2HeadLogits {
