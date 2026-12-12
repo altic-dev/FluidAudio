@@ -1,4 +1,4 @@
-import CohereV2Metal
+@testable import CohereV2Metal
 import Foundation
 import XCTest
 
@@ -39,6 +39,22 @@ final class CohereV2MetalNetworkTests: XCTestCase {
             decoderHeadDim: 128, vocabSize: vocab, eos: eos, prompts: ["en": ["verbatim": prompt]],
             timestampLayer: heads ? 8 : nil, boundaryLayer: heads ? 18 : nil, ctcClasses: heads ? 14965 : nil,
             blank: heads ? 14964 : nil)
+    }
+
+    func testQ8DecoderRowCountPreservesTheHeadAndOtherHardware() {
+        for profile in GPUProfile.allCases {
+            for layers in [4, 8] {
+                for role in CohereMetalEngine.Role.allCases {
+                    let rows = CohereMetalEngine.q8Rows(for: role, profile: profile, decoderLayers: layers)
+                    switch (profile, layers, role) {
+                    case (_, _, .head): XCTAssertEqual(rows, 4)
+                    case (.apple10Wide, 8, _): XCTAssertEqual(rows, 1)
+                    case (_, _, .gateUp): XCTAssertEqual(rows, 2)
+                    default: XCTAssertEqual(rows, 4)
+                    }
+                }
+            }
+        }
     }
 
     func testMatchingExportLoads() throws {

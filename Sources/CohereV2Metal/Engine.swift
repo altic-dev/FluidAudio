@@ -224,6 +224,13 @@ public final class CohereMetalEngine {
         let selfAttnThreads, crossAttnThreads, selfAttnOneThreads, selfAttnOneGroups: Int
     }
 
+    /// A single row per SIMD group gives the wide M5 GPU enough parallel work on the 2B decoder.
+    /// Keep the vocabulary reduction grouped identically so that scores and tie breaking stay unchanged.
+    static func q8Rows(for role: Role, profile: GPUProfile, decoderLayers: Int) -> Int {
+        if profile == .apple10Wide, decoderLayers == 8, role != .head { return 1 }
+        return role == .gateUp ? 2 : 4
+    }
+
     /// Prepares the decoder's matrices: pre-quantized tensors in weights.bin (`q4` or `i8`) are bound zero-copy from
     /// `model.buffer`, while any fp16 tensors are quantized once on the GPU into a private `packed` buffer.
     private func quantizeDecoder(int4: Set<Role>, rows rowChoice: [Role: Int]) throws {
@@ -345,7 +352,7 @@ public final class CohereMetalEngine {
                     tgBytes: tgBytes,
                     multiRow: multiRow, multiPerGroup: 8, multiThreads: 256)
             } else {
-                let r = rowChoice[role] ?? (role == .gateUp ? 2 : 4)
+                let r = rowChoice[role] ?? Self.q8Rows(for: role, profile: gpu.profile, decoderLayers: dc.layers)
                 let pipeline = try gpu.pipeline(
                     "gemv_q8_r\(r)", ints: [0: epi.rawValue], bools: [2: true, 4: norm, 6: role == .head])
                 let multiRow = try gpu.pipeline(
