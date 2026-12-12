@@ -48,7 +48,7 @@ struct ChunkProcessor {
             progressHandler: progressHandler
         )
 
-        guard var mergedTokens = chunkOutputs.first else {
+        guard !chunkOutputs.isEmpty else {
             return await manager.processTranscriptionResult(
                 tokenIds: [],
                 timestamps: [],
@@ -60,16 +60,8 @@ struct ChunkProcessor {
             )
         }
 
-        if chunkOutputs.count > 1 {
-            for chunk in chunkOutputs.dropFirst() {
-                mergedTokens = AsrChunkTokenMerger.mergePair(
-                    mergedTokens, chunk, sampleRate: sampleRate, overlapSeconds: overlapSeconds)
-            }
-        }
-
-        if mergedTokens.count > 1 {
-            mergedTokens.sort { $0.timestamp < $1.timestamp }
-        }
+        let mergedTokens = AsrChunkTokenMerger.merge(
+            chunkOutputs, sampleRate: sampleRate, overlapSeconds: overlapSeconds)
 
         let allTokens = mergedTokens.map { $0.token }
         let allTimestamps = mergedTokens.map { $0.timestamp }

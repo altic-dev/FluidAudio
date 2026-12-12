@@ -334,14 +334,11 @@ public actor ParakeetIncrementalSession {
         windows: [[TokenWindow]],
         processingTime: TimeInterval
     ) async -> ASRResult {
-        var mergedTokens = AsrChunkTokenMerger.merge(
+        let mergedTokens = AsrChunkTokenMerger.merge(
             windows,
             sampleRate: layout.sampleRate,
             overlapSeconds: layout.overlapSeconds
         )
-        if mergedTokens.count > 1 {
-            mergedTokens.sort { $0.timestamp < $1.timestamp }
-        }
         return await manager.processTranscriptionResult(
             tokenIds: mergedTokens.map(\.token),
             timestamps: mergedTokens.map(\.timestamp),

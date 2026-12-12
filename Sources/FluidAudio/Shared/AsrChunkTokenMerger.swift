@@ -21,7 +21,8 @@ enum AsrChunkTokenMerger {
         let end: Double
     }
 
-    /// Merge a sequence of per-window token lists (in chunk order) into one stream.
+    /// Merge a sequence of per-window token lists (in chunk order) into one stream, in text order with
+    /// non-decreasing timestamps.
     static func merge(
         _ chunks: [[TokenWindow]],
         sampleRate: Int,
@@ -31,7 +32,22 @@ enum AsrChunkTokenMerger {
         for chunk in chunks.dropFirst() {
             merged = mergePair(merged, chunk, sampleRate: sampleRate, overlapSeconds: overlapSeconds)
         }
-        return merged
+        return monotonicTimestamps(merged)
+    }
+
+    /// The merged order is the text order; timestamps are only metadata. At a seam the merger keeps the left
+    /// window's copy of the matched tokens and appends the right window's suffix, and the two windows number frames
+    /// from slightly different offsets, so a token can carry an earlier frame than the one before it. Sorting by
+    /// timestamp then moves it ahead and scrambles words ("clicked the button" -> "click theed button"; upstream
+    /// FluidInference/FluidAudio#825). So timestamps are clamped up to the running maximum instead, never reordered.
+    static func monotonicTimestamps(_ tokens: [TokenWindow]) -> [TokenWindow] {
+        var result = tokens
+        var latest = Int.min
+        for index in result.indices {
+            latest = max(latest, result[index].timestamp)
+            result[index].timestamp = latest
+        }
+        return result
     }
 
     /// Merge two adjacent windows (`left` precedes `right`).
