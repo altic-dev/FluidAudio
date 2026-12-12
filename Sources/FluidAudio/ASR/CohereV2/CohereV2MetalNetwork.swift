@@ -17,7 +17,6 @@ final class CohereV2MetalNetwork: CohereV2Network {
         let encoderFrames: Int
         let melFrames: Int
         let timed: Bool
-        let commandBuffer: MTLCommandBuffer
     }
 
     private let engine: CohereMetalEngine
@@ -55,8 +54,7 @@ final class CohereV2MetalNetwork: CohereV2Network {
         }
         timings.encoder = Date().timeIntervalSince(started)
         return Encoded(
-            id: self.lastEncoded, encoderFrames: encoded.T3, melFrames: features.validFrames, timed: timed,
-            commandBuffer: encoded.commandBuffer)
+            id: self.lastEncoded, encoderFrames: encoded.T3, melFrames: features.validFrames, timed: timed)
     }
 
     func validEncoderFrames(_ window: Encoded) -> Int {
@@ -100,8 +98,14 @@ final class CohereV2MetalNetwork: CohereV2Network {
             })
     }
 
+    var supportsPreviewReuse: Bool { true }
+
+    func isCurrent(_ window: Encoded) -> Bool {
+        window.id == self.lastEncoded
+    }
+
     private func checkCurrent(_ window: Encoded) throws {
-        guard window.id == self.lastEncoded else {
+        guard self.isCurrent(window) else {
             throw CohereV2Error.predictionFailed("a later window replaced this one on the GPU")
         }
     }

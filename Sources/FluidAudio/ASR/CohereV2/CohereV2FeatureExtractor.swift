@@ -127,22 +127,30 @@ public final class CohereV2FeatureExtractor {
     private func normalize(_ values: inout [Float], frames: Int, validFrames: Int) {
         let mels = self.mel.mels
         let epsilon = self.mel.normalizeEpsilon
-        for m in 0..<mels {
-            var sum = 0.0
-            for t in 0..<validFrames {
-                sum += Double(values[t * mels + m])
-            }
-            let mean = sum / Double(validFrames)
-            var squares = 0.0
-            for t in 0..<validFrames {
-                let d = Double(values[t * mels + m]) - mean
-                squares += d * d
-            }
-            let std = (squares / Double(validFrames - 1)).squareRoot()
-            let scale = 1 / (std + epsilon)
-            for t in 0..<frames {
-                values[t * mels + m] = t < validFrames ? Float((Double(values[t * mels + m]) - mean) * scale) : 0
+        // Traverse contiguous mel bins, preserving the summation order within each bin.
+        var means = [Double](repeating: 0, count: mels)
+        var scales = means
+        for t in 0..<validFrames {
+            let row = t * mels
+            for m in 0..<mels { means[m] += Double(values[row + m]) }
+        }
+        for m in 0..<mels { means[m] /= Double(validFrames) }
+        for t in 0..<validFrames {
+            let row = t * mels
+            for m in 0..<mels {
+                let d = Double(values[row + m]) - means[m]
+                scales[m] += d * d
             }
         }
+        for m in 0..<mels {
+            scales[m] = 1 / ((scales[m] / Double(validFrames - 1)).squareRoot() + epsilon)
+        }
+        for t in 0..<validFrames {
+            let row = t * mels
+            for m in 0..<mels {
+                values[row + m] = Float((Double(values[row + m]) - means[m]) * scales[m])
+            }
+        }
+        for i in (validFrames * mels)..<(frames * mels) { values[i] = 0 }
     }
 }

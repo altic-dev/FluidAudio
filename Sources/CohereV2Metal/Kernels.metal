@@ -165,6 +165,22 @@ template [[host_name("gemm_128x64_8")]] kernel void gemm<128, 64, 8>(device cons
 template [[host_name("gemm_128x128_8")]] kernel void gemm<128, 128, 8>(device const half *, device const half *,
     device const float *, device void *, constant GemmParams &, uint2);
 
+// Each 16-weight block has eight signed nibble pairs and one byte giving its scale
+// relative to the largest block in this row. Unpack into the serial pass's shared workspace.
+kernel void expand_encoder_q4b16(device const uint *packedWeights [[buffer(0)]],
+                                device const uchar *scales [[buffer(1)]],
+                                device char4 *out [[buffer(2)]],
+                                uint block [[thread_position_in_grid]]) {
+    const float scale = float(scales[block]) * (127.0f / (255.0f * 7.0f));
+    for (uint i = 0; i < 2; ++i) {
+        const uint pairs = packedWeights[2 * block + i];
+        const int4 lo = (int4((uint4(pairs) >> uint4(0,4,8,12)) & 15u) ^ 8) - 8;
+        const int4 hi = (int4((uint4(pairs) >> uint4(16,20,24,28)) & 15u) ^ 8) - 8;
+        out[4 * block + 2 * i] = char4(clamp(rint(float4(lo) * scale), -127.0f, 127.0f));
+        out[4 * block + 2 * i + 1] = char4(clamp(rint(float4(hi) * scale), -127.0f, 127.0f));
+    }
+}
+
 // Native Metal 4 int8 sequence matrix multiply: Y[M, N] = (X_half[M, K] · W_i8[N, K]ᵀ) * rowScale[n] + bias[n].
 // Uses hardware half x int8_t -> float matmul2d so encoder weights take half the memory and bandwidth with one
 // epilogue multiply for per-row dequantization.

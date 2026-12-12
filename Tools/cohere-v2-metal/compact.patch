@@ -1,0 +1,31 @@
+--- a/tools/export.py
++++ b/tools/export.py
+@@ -89 +89 @@
+-    parser.add_argument("--encoder-quant", choices=("fp16", "q8"), default="fp16",
++    parser.add_argument("--encoder-quant", choices=("fp16", "q8", "q4b16"), default="fp16",
+@@ -96,0 +97 @@
++    torch.set_num_threads(6)
+@@ -126,0 +128,15 @@
++        elif dtype == "q4b16":
++            # One signed nibble per weight, one unsigned relative scale per 16 values.
++            # Refine scale by least squares, then encode relative to this row's widest block.
++            x = value.detach().float().reshape(arr.shape[0], -1, 16)
++            scale = x.abs().amax(dim=-1, keepdim=True).clamp_min(1e-12) / 7
++            for _ in range(2):
++                q = (x / scale).round().clamp(-7, 7)
++                scale = ((x * q).sum(-1, keepdim=True) / (q * q).sum(-1, keepdim=True).clamp_min(1)).clamp_min(1e-12)
++            peak = scale.amax(dim=1, keepdim=True)
++            blocks = (scale * (255 / peak)).round().clamp(1, 255)
++            q = (x / (blocks * (peak / 255))).round().clamp(-7,7).to(torch.int8)
++            packed = ((q[..., ::2] & 15) | (q[..., 1::2] << 4)).contiguous().numpy()
++            tensors[name] = (packed, "q4b16", list(arr.shape))
++            tensors[name + ".blocks"] = (blocks.to(torch.uint8).contiguous().numpy(), "u8", [arr.shape[0], arr.shape[1] // 16])
++            tensors[name + ".s"] = ((peak * (7 / 127)).contiguous().numpy(), "f32", [arr.shape[0]])
+@@ -139 +155 @@
+-        return "i8" if args.encoder_quant == "q8" else "f16"
++        return {"fp16": "f16", "q8": "i8", "q4b16": "q4b16"}[args.encoder_quant]
+@@ -239,2 +255,2 @@
+-    # The 2.15B text bundle omits the Nano-only timestamp heads and fits in a 4 GiB Metal buffer.
+-    has_align = (bundle == "nano" and not args.skip_alignment
++    # The compact 2B bundle has room for the timing heads.
++    has_align = ((bundle == "nano" or args.encoder_quant == "q4b16") and not args.skip_alignment

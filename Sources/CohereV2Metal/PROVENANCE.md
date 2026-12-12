@@ -14,3 +14,7 @@ Changed for FluidAudio (see Documentation/ASR/CohereV2Engines.md):
 - every Metal allocation and pipeline failure throws instead of trapping.
 - the decoder head's argmax pairs carry a softmax sum, so `decode` returns each predicted token's log-probability; it
   can ban one token at the first generated position and stop after a number of tokens.
+- The 2B port captures boundary features at layer 24 and validates both 1280-wide projections.
+  The compact encoder stores signed 4-bit weights with one relative scale per 16 values and a row scale.
+  Each matrix expands into reusable GPU workspace immediately before its int8 multiplication.
+  Live previews retain the two timing inputs and run the timing heads only when word times are requested.

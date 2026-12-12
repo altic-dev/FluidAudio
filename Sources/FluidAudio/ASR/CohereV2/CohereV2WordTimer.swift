@@ -62,6 +62,7 @@ public struct CohereV2WordTimer {
     struct CTCColumns {
         let classes: [Int]
         private(set) var logProbabilities: [Float] = []
+        private var scratch: [Float] = []
 
         init(classes: [Int], frames: Int) {
             self.classes = classes
@@ -76,10 +77,17 @@ public struct CohereV2WordTimer {
         mutating func append(row: UnsafeBufferPointer<Float>) {
             var maximum: Float = 0
             vDSP_maxv(row.baseAddress!, 1, &maximum, vDSP_Length(row.count))
-            var sum: Float = 0
-            for value in row {
-                sum += expf(value - maximum)
+            // Use one row of workspace, never a second frames × vocabulary matrix.
+            if scratch.count != row.count { scratch = Array(repeating: 0, count: row.count) }
+            var shift = -maximum
+            var count = Int32(row.count)
+            scratch.withUnsafeMutableBufferPointer { buffer in
+                guard let base = buffer.baseAddress, let input = row.baseAddress else { return }
+                vDSP_vsadd(input, 1, &shift, base, 1, vDSP_Length(row.count))
+                vvexpf(base, base, &count)
             }
+            var sum: Float = 0
+            for value in scratch { sum += value }
             let logSum = logf(sum)
             for column in self.classes {
                 self.logProbabilities.append(row[column] - maximum - logSum)

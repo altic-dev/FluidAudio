@@ -28,20 +28,35 @@ struct CohereV2Stream {
     var committed: [CohereV2WindowTranscript] = []
     var openStart = 0
     var decodedThrough = 0
-    /// The open window's tokens from the last partial, the draft for the next decode of the same start.
-    var draft: [Int] = []
-    var draftStart = -1
+    /// An open window is reusable only until the samples or the backing GPU window change.
+    var preview: CohereV2Preview?
     /// Committed text cut where the open window starts, kept until another window commits.
     var committedText: (windows: Int, text: String, words: [MergedWord])?
     var previousWords: [Substring] = []
+    var heardSpeech = false
+
+    /// Append in place and inspect each new sample at most once, even through a long pause.
+    mutating func append(_ delta: [Float]) -> Bool {
+        samples.append(contentsOf: delta)
+        if !heardSpeech {
+            heardSpeech = options.partialSilenceLevel <= 0 || delta.contains { abs($0) >= options.partialSilenceLevel }
+        }
+        return heardSpeech && samples.count - decodedThrough >= partialIntervalSamples
+    }
+
+    func reusableWindow(start: Int, end: Int) throws -> CohereV2WindowTranscript? {
+        guard let preview, preview.window.startSample == start, preview.window.endSample == end else {
+            return nil
+        }
+        return try preview.finalize?()
+    }
 }
 
 /// Live transcription with the same window plan and merge as `transcribe(audioSamples:)`: a window is decoded once,
 /// as soon as the audio so far fixes its edges (`LongAudioWindowPlanner.closedWindow`), and the open window at the
-/// end is decoded again for each partial, drafted from the previous partial and without word times. Partial text is
-/// the committed windows cut at the open window's start plus the open window's text. Committed windows and the final
-/// window decode without a draft (a drafted block check rounds differently on rare fp16 near-ties), and the final
-/// transcript adds retry windows, so it is exactly what `transcribe(audioSamples:)` returns for the whole recording.
+/// end is decoded for each partial. Core ML can draft partials but always decodes final windows without a draft.
+/// Metal keeps the latest greedy result and two timing inputs. Only an exact match may skip a second decode.
+/// The final pass still aligns the words, merges windows and retries gaps as in `transcribe(audioSamples:)`.
 @available(macOS 15, iOS 18, *)
 extension CohereV2AsrManager {
     public func startStream(
@@ -58,15 +73,10 @@ extension CohereV2AsrManager {
     /// Adds samples; returns a partial when at least the partial interval of new audio arrived since the last one
     /// and that audio is not silent (`Options.partialSilenceLevel`).
     public func appendStream(_ samples: [Float]) throws -> CohereV2Partial? {
-        guard var stream = self.stream else {
+        guard let ready = self.stream?.append(samples) else {
             throw CohereV2Error.predictionFailed("no live transcription; call startStream first")
         }
-        stream.samples += samples
-        self.stream = stream
-        guard stream.samples.count - stream.decodedThrough >= stream.partialIntervalSamples else { return nil }
-        guard Self.loudest(stream.samples[stream.decodedThrough...]) >= stream.options.partialSilenceLevel else {
-            return nil
-        }
+        guard ready else { return nil }
         return try self.streamPartial()
     }
 
@@ -80,15 +90,16 @@ extension CohereV2AsrManager {
         try self.commitClosedWindows(&stream, runner: runner)
         var openText = ""
         if stream.samples.count > stream.openStart {
-            let open = try runner.run(
+            let previous = stream.preview?.window
+            let open = try runner.preview(
                 samples: Array(stream.samples[stream.openStart...]), startSample: stream.openStart,
                 language: stream.language, mode: stream.mode,
-                draft: stream.draftStart == stream.openStart ? stream.draft : [], timed: false)
-            stream.draft = open.tokens
-            stream.draftStart = stream.openStart
-            openText = open.text
+                draft: previous?.startSample == stream.openStart ? previous?.tokens ?? [] : [])
+            stream.preview = open
+            openText = open.window.text
         }
         stream.decodedThrough = stream.samples.count
+        stream.heardSpeech = false
         let sampleRate = Double(runner.manifest.sampleRate)
         let committed = Self.committedText(&stream, sampleRate: sampleRate)
         let text = Self.joined(committed.text, openText)
@@ -111,7 +122,9 @@ extension CohereV2AsrManager {
         let runner = try self.loadedRunner()
         try self.commitClosedWindows(&stream, runner: runner)
         var windows = stream.committed
-        if stream.samples.count > stream.openStart {
+        if let final = try stream.reusableWindow(start: stream.openStart, end: stream.samples.count) {
+            windows.append(final)
+        } else if stream.samples.count > stream.openStart {
             windows.append(
                 try runner.run(
                     samples: Array(stream.samples[stream.openStart...]), startSample: stream.openStart,
@@ -132,10 +145,13 @@ extension CohereV2AsrManager {
             in: stream.samples, from: stream.openStart, options: plan)
         {
             let window = closed.window
-            stream.committed.append(
-                try runner.run(
+            let transcript =
+                try stream.reusableWindow(start: window.startSample, end: window.endSample)
+                ?? runner.run(
                     samples: Array(stream.samples[window.startSample..<window.endSample]),
-                    startSample: window.startSample, language: stream.language, mode: stream.mode))
+                    startSample: window.startSample, language: stream.language, mode: stream.mode)
+            stream.committed.append(transcript)
+            stream.preview = nil
             stream.openStart = closed.nextStart
         }
     }
@@ -179,9 +195,5 @@ extension CohereV2AsrManager {
         default:
             return false
         }
-    }
-
-    static func loudest(_ samples: ArraySlice<Float>) -> Float {
-        samples.reduce(0) { max($0, abs($1)) }
     }
 }

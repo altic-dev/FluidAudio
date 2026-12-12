@@ -117,6 +117,10 @@ struct CohereV2HeadLogits {
 /// Calls come from one window at a time, inside `CohereV2AsrManager`.
 @available(macOS 15, iOS 18, *)
 protocol CohereV2Network: AnyObject {
+    /// Only a greedy preview whose GPU state is still current can supply final word times.
+    var supportsPreviewReuse: Bool { get }
+    func isCurrent(_ window: Encoded) -> Bool
+
     /// One encoded window, owned by the engine.
     associatedtype Encoded
 
@@ -141,11 +145,28 @@ protocol CohereV2Network: AnyObject {
     func timingHeads(_ window: Encoded) throws -> CohereV2HeadLogits
 }
 
+@available(macOS 15, iOS 18, *)
+extension CohereV2Network {
+    var supportsPreviewReuse: Bool { false }
+    func isCurrent(_ window: Encoded) -> Bool { false }
+}
+
+/// Kept by a single actor-owned stream. The closure holds only a window handle and its tokens, never PCM.
+@available(macOS 15, iOS 18, *)
+struct CohereV2Preview {
+    let window: CohereV2WindowTranscript
+    var finalize: (() throws -> CohereV2WindowTranscript?)?
+}
+
 /// What `CohereV2AsrManager` needs from a loaded model, whatever engine runs it.
 @available(macOS 15, iOS 18, *)
 protocol CohereV2WindowRunning: AnyObject {
     var manifest: CohereV2Manifest { get }
     var featureExtractor: CohereV2FeatureExtractor { get }
+
+    func preview(
+        samples: [Float], startSample: Int, language: String, mode: CohereV2TranscriptMode, draft: [Int]
+    ) throws -> CohereV2Preview
 
     func runWindow(
         samples: [Float], startSample: Int, language: String, mode: CohereV2TranscriptMode,
@@ -198,14 +219,26 @@ final class CohereV2WindowRunner<Network: CohereV2Network>: CohereV2WindowRunnin
         try autoreleasepool {
             try self.decodeWindow(
                 samples: samples, startSample: startSample, language: language, mode: mode, timingMode: timingMode,
-                draft: draft, timed: timed)
+                draft: draft, timed: timed, preview: false
+            ).window
+        }
+    }
+
+    func preview(
+        samples: [Float], startSample: Int, language: String, mode: CohereV2TranscriptMode, draft: [Int]
+    ) throws -> CohereV2Preview {
+        try autoreleasepool {
+            let reuse = self.timer != nil && self.network.supportsPreviewReuse
+            return try self.decodeWindow(
+                samples: samples, startSample: startSample, language: language, mode: mode,
+                timingMode: .boundaryHead, draft: reuse ? [] : draft, timed: false, preview: reuse)
         }
     }
 
     private func decodeWindow(
         samples: [Float], startSample: Int, language: String, mode: CohereV2TranscriptMode,
-        timingMode: CohereV2WordTimer.Mode, draft: [Int], timed: Bool
-    ) throws -> CohereV2WindowTranscript {
+        timingMode: CohereV2WordTimer.Mode, draft: [Int], timed: Bool, preview: Bool
+    ) throws -> CohereV2Preview {
         let manifest = self.manifest
         guard samples.count <= manifest.windowSamples else {
             throw CohereV2Error.predictionFailed(
@@ -219,20 +252,18 @@ final class CohereV2WindowRunner<Network: CohereV2Network>: CohereV2WindowRunnin
             defer { clock = now }
             return now.timeIntervalSince(clock)
         }
-        let offset = Double(startSample) / Double(manifest.sampleRate)
         let endSample = startSample + samples.count
         let features = self.featureExtractor.features(samples: samples)
         guard features.validFrames > 1 else {
             timings.features = lap()
-            return CohereV2WindowTranscript(
-                startSample: startSample, endSample: endSample, tokens: [], text: "", capped: false, words: [],
-                wordTimes: [], alignmentError: nil, speechFrameCenters: [], timings: timings)
+            return CohereV2Preview(
+                window: CohereV2WindowTranscript(
+                    startSample: startSample, endSample: endSample, tokens: [], text: "", capped: false, words: [],
+                    wordTimes: [], alignmentError: nil, speechFrameCenters: [], timings: timings))
         }
         timings.features = lap()
-        let encoded = try self.network.encode(features, timed: timed, timings: &timings)
+        let encoded = try self.network.encode(features, timed: timed || preview, timings: &timings)
         _ = lap()
-        let validEncoderFrames = self.network.validEncoderFrames(encoded)
-
         var generated = try self.network.decode(encoded, prompt: prompt, draft: draft, options: .init(scored: true))
         if generated.tokens.first == prompt[0], self.vocabulary.text(of: generated.tokens).isEmpty {
             generated = try CohereV2NoSpeechCheck.check(generated, draft: draft) { draft, options in
@@ -243,17 +274,37 @@ final class CohereV2WindowRunner<Network: CohereV2Network>: CohereV2WindowRunnin
         timings.decoderSteps = generated.steps
 
         let text = self.vocabulary.text(of: generated.tokens)
-        guard timed else {
-            return CohereV2WindowTranscript(
-                startSample: startSample, endSample: endSample, tokens: generated.tokens, text: text,
-                capped: generated.capped, words: [], wordTimes: [], alignmentError: nil, speechFrameCenters: [],
-                timings: timings)
+        let window = CohereV2WindowTranscript(
+            startSample: startSample, endSample: endSample, tokens: generated.tokens, text: text,
+            capped: generated.capped, words: [], wordTimes: [], alignmentError: nil, speechFrameCenters: [],
+            timings: timings)
+        let frames = features.validFrames
+        if preview {
+            return CohereV2Preview(window: window) { [self] in
+                guard self.network.isCurrent(encoded) else { return nil }
+                return try self.align(window, encoded: encoded, frames: frames, language: language, mode: timingMode)
+            }
         }
+        guard timed else { return CohereV2Preview(window: window) }
+        return CohereV2Preview(
+            window: try self.align(window, encoded: encoded, frames: frames, language: language, mode: timingMode))
+    }
+
+    private func align(
+        _ window: CohereV2WindowTranscript, encoded: Network.Encoded, frames: Int, language: String,
+        mode: CohereV2WordTimer.Mode
+    ) throws -> CohereV2WindowTranscript {
+        var timings = window.timings
+        let validEncoderFrames = self.network.validEncoderFrames(encoded)
+        let offset = Double(window.startSample) / Double(manifest.sampleRate)
+        let text = window.text
+        let started = Date()
         guard let timer = self.timer else {
             throw CohereV2Error.invalidModel("word timing was not loaded")
         }
         let heads = try self.network.timingHeads(encoded)
-        timings.timingHeads = lap()
+        let alignmentStart = Date()
+        timings.timingHeads = alignmentStart.timeIntervalSince(started)
         let speech = try Self.speechFrameCenters(
             heads, frames: validEncoderFrames, blank: manifest.timing.blank,
             frameSeconds: Double(manifest.subsamplingFactor * manifest.mel.hopLength) / Double(manifest.sampleRate),
@@ -268,12 +319,12 @@ final class CohereV2WindowRunner<Network: CohereV2Network>: CohereV2WindowRunnin
                     try heads.forEachCTCRow(validEncoderFrames) { columns.append(row: $0) }
                     return columns
                 },
-                boundaryLogits: heads.boundary, validMelFrames: features.validFrames, mode: timingMode,
+                boundaryLogits: heads.boundary, validMelFrames: frames, mode: mode,
                 offset: offset)
-        timings.alignment = lap()
+        timings.alignment = Date().timeIntervalSince(alignmentStart)
         return CohereV2WindowTranscript(
-            startSample: startSample, endSample: endSample, tokens: generated.tokens, text: text,
-            capped: generated.capped, words: timed.words,
+            startSample: window.startSample, endSample: window.endSample, tokens: window.tokens, text: text,
+            capped: window.capped, words: timed.words,
             wordTimes: timed.times.map { .init(text: $0.text, start: $0.start, end: $0.end) },
             alignmentError: timed.error, speechFrameCenters: speech, timings: timings)
     }

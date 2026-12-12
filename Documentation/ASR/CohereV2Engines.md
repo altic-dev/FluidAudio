@@ -20,8 +20,27 @@ Status: design, 2026-12-10. Nothing here is built yet.
   `transcribe(audioSamples:)` on the whole recording
 - Word times (`transcription.words`): meetings depend on them (`supportsWordTimings`, turn merge gaps)
 
-Everything above one window (long-audio window plan, timed-word merge, retry windows over skipped speech, streaming,
-partials, committed windows) already lives in the manager and only calls `CohereV2WindowRunner.run`.
+The manager owns window planning, merging, retries and streaming. It sends the open window to
+`CohereV2WindowRunner.preview` and uses `run` for fresh final decodes.
+
+## When a preview can become final
+
+The Metal decoder is greedy. The stream keeps one decoded preview with its sample range, an encoder generation
+and the two intermediate tensors needed for timing. If the range and generation still match, Stop runs the timing
+heads and aligns the words without another encode or decode. The same rule applies when an open window closes.
+Later audio, a different window boundary or an intervening encode requires a fresh decode. Core ML can use draft
+tokens for previews and always decodes the final window without a draft. Both paths still merge and retry gaps.
+
+This is windowed streaming. The feature extractor normalizes each mel bin across the window and seeds dither
+from the sample count. Appending even a short tail can change earlier features. Reusing earlier decoder state
+unconditionally would risk changing the last words.
+
+## Compact Metal weights
+
+The 2B export stores two signed weights per byte with one scale per 16 weights and one scale per row.
+The GPU expands a matrix to int8 immediately before its multiplication. The serial compute pass reuses a
+subsampling buffer after its last input read, allocating a larger workspace only if the largest matrix needs it.
+The decoder remains int8. The archive size, Metal allocations and process footprint are separate measurements.
 
 ## Where the line goes
 
@@ -93,11 +112,11 @@ One manifest format (`cohere_v2.json`) for both, so the shared host files are th
 
 ## Engine choice and fallback (FluidVoice)
 
-- Setting `cohereFastMode`, default off, saved in backups.
+- Fast mode is off by default and selected separately for each model.
 - Metal is used only when all hold: Fast mode on, macOS 26 or later, the model's Metal folder is complete and
   loads. Otherwise Core ML, with a log line saying why.
-- The Core ML folder stays installed as the fallback; Fast mode downloads the Metal folder in addition.
-- A Metal load failure falls back to Core ML in the same `prepare` call; the user still gets a working model.
+- Metal can load on its own. An existing Core ML folder remains available for fallback.
+- If Metal fails to load, the same preparation tries Core ML and may need to download it.
 - Toggling Fast mode never swaps the engine mid-recording: the change applies when the provider next prepares
   (same path as a model change).
 - Deleting the model deletes both folders.

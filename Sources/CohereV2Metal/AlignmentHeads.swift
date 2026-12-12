@@ -1,10 +1,8 @@
 import Foundation
 import Metal
 
-/// The model's two word timestamp heads on the GPU, as transformers' `CohereAsrV2AlignmentHead` computes them: the word
-/// timestamp (CTC) head on the output of encoder block 8, per encoder frame (80 ms), and the word boundary head on block
-/// 18 and the log-mel features, per spectrogram frame (10 ms). They read the encoder pass that transcribes, so they cost
-/// only their own small multiplies. Made the first time timestamps are asked for; until then nothing here exists.
+/// Capture the two layers named by the export. Nano and 2B use different encoder widths and boundary layers.
+/// Both project to the same hidden width for 10 ms word boundaries and use 80 ms frames for CTC.
 final class AlignmentHeads {
     struct Config: Decodable {
         let ctc_layer, boundary_layer, classes, blank, hidden, kernel, subsampling, window, min_duration: Int
@@ -23,7 +21,7 @@ final class AlignmentHeads {
         classifyPipe: MTLComputePipelineState
 
     // GPU buffers, sized for the longest chunk the engine transcribes
-    private let h8, h18, encProj, hb, cols, g, gh, partial, stats: MTLBuffer
+    private let timestampInput, boundaryInput, encProj, hb, cols, g, gh, partial, stats: MTLBuffer
     /// Word timestamp head: logits [frames, classes] and each frame's log-sum-exp, read on the CPU.
     let logits, lse: MTLBuffer
     /// Word boundary head: (start, end) logits per spectrogram frame, read on the CPU.
@@ -42,10 +40,36 @@ final class AlignmentHeads {
     private let blocks: [Block]
     private let ctcW, ctcB, encW, encB, sub, melW, melB, clsW, clsB: Int
 
-    init(gpu: GPU, model: Model) throws {
-        guard model.config.encoder.dim == 768 else {
-            throw EngineError.badModel("word timestamps and forced alignment support Nano only")
+    // The two projections consume the full encoder row (768 for Nano, 1280 for 2B).
+    // Check both before dispatch: a smaller projection would read into the next tensor.
+    static func checkTensors(_ entries: [String: Model.Entry], encoderWidth: Int, config: Config) throws {
+        func check(_ name: String, _ shape: [Int], _ dtype: String = "f32") throws {
+            guard let entry = entries[name], entry.shape == shape, entry.dtype == dtype else {
+                throw EngineError.badModel("expected \(name) to be \(dtype) \(shape)")
+            }
         }
+        let hidden = config.hidden
+        try check("align.ctc.w", [config.classes, encoderWidth], "f16")
+        try check("align.ctc.b", [config.classes])
+        try check("align.proj.enc.w", [hidden, encoderWidth], "f16")
+        try check("align.proj.enc.b", [hidden])
+        try check("align.proj.sub", [config.subsampling, hidden])
+        try check("align.proj.mel.w", [hidden, 128 * config.kernel], "f16")
+        try check("align.proj.mel.b", [hidden])
+        try check("align.cls.w", [2, hidden])
+        try check("align.cls.b", [2])
+        for i in config.dilations.indices {
+            let prefix = "align.wb.\(i)."
+            try check(prefix + "norm.w", [hidden])
+            try check(prefix + "norm.b", [hidden])
+            try check(prefix + "conv.w", [hidden, hidden * config.kernel], "f16")
+            try check(prefix + "conv.b", [hidden])
+            try check(prefix + "pw.w", [hidden, hidden], "f16")
+            try check(prefix + "pw.b", [hidden])
+        }
+    }
+
+    init(gpu: GPU, model: Model) throws {
         guard
             let align = try JSONDecoder().decode(
                 Index.self, from: Data(contentsOf: model.folder.appendingPathComponent("index.json"))
@@ -54,32 +78,18 @@ final class AlignmentHeads {
         else {
             throw EngineError.badModel("this export has no word timestamp heads; run tools/export.py again")
         }
-        guard align.hidden == 256, align.kernel == 5, align.subsampling == 8, align.dilations.count == 4,
+        guard align.hidden == 256, align.kernel == 5, align.subsampling == 8, align.dilations == [1, 2, 4, 8],
             model.config.mel.bins == 128
         else {
             throw EngineError.badModel("the word timestamp heads have a shape the kernels don't expect")
         }
-        guard align.classes > 0, align.blank >= 0, align.blank < align.classes,
+        guard align.classes == 14965, align.blank == align.classes - 1,
             (0..<model.config.encoder.layers).contains(align.ctc_layer),
-            (0..<model.config.encoder.layers).contains(align.boundary_layer), align.dilations.allSatisfy({ $0 > 0 })
+            (0..<model.config.encoder.layers).contains(align.boundary_layer), align.ctc_layer != align.boundary_layer
         else {
             throw EngineError.badModel("the word timestamp heads' config is out of range")
         }
-        let blockTensors = (0..<align.dilations.count).flatMap { i in
-            ["norm.w", "norm.b", "conv.w", "conv.b", "pw.w", "pw.b"].map { "align.wb.\(i).\($0)" }
-        }
-        let tensors =
-            [
-                "align.ctc.w", "align.ctc.b", "align.proj.enc.w", "align.proj.enc.b", "align.proj.sub",
-                "align.proj.mel.w",
-                "align.proj.mel.b", "align.cls.w", "align.cls.b",
-            ] + blockTensors
-        if let missing = tensors.first(where: { model.entries[$0] == nil }) {
-            throw EngineError.badModel("the word timestamp heads are incomplete: no \(missing)")
-        }
-        guard model.entries["align.ctc.w"]?.shape == [align.classes, model.config.encoder.dim] else {
-            throw EngineError.badModel("the word timestamp head's classifier has an unexpected shape")
-        }
+        try Self.checkTensors(model.entries, encoderWidth: model.config.encoder.dim, config: align)
         config = align
         self.model = model
         let device = gpu.device
@@ -122,8 +132,8 @@ final class AlignmentHeads {
         let H = align.hidden
         func shared(_ n: Int) throws -> MTLBuffer { try gpu.buffer(bytes: n, options: .storageModeShared) }
         func priv(_ n: Int) throws -> MTLBuffer { try gpu.buffer(bytes: n, options: .storageModePrivate) }
-        h8 = try priv(maxT3 * D * 2)
-        h18 = try priv(maxT3 * D * 2)
+        timestampInput = try priv(maxT3 * D * 2)
+        boundaryInput = try priv(maxT3 * D * 2)
         logits = try shared(maxT3 * align.classes * 4)
         lse = try shared(maxT3 * 4)
         encProj = try priv(maxT3 * H * 4)
@@ -159,7 +169,7 @@ final class AlignmentHeads {
         let e = pass.begin("align capture")
         e.setComputePipelineState(capturePipe)
         e.setBuffer(x, offset: 0, index: 0)
-        e.setBuffer(layer == config.ctc_layer ? h8 : h18, offset: 0, index: 1)
+        e.setBuffer(layer == config.ctc_layer ? timestampInput : boundaryInput, offset: 0, index: 1)
         var n4 = UInt32(rows * model.config.encoder.dim / 4)
         e.setBytes(&n4, length: 4, index: 2)
         e.dispatchThreads(
@@ -201,7 +211,7 @@ final class AlignmentHeads {
         }
 
         // word timestamp (CTC) head
-        gemm("align ctc", ctcGemm, x: h8, w: ctcW, b: ctcB, out: logits, M: T3, N: C, K: D)
+        gemm("align ctc", ctcGemm, x: timestampInput, w: ctcW, b: ctcB, out: logits, M: T3, N: C, K: D)
         var e = pass.begin("align lse")
         e.setComputePipelineState(lsePipe)
         e.setBuffer(logits, offset: 0, index: 0)
@@ -212,7 +222,7 @@ final class AlignmentHeads {
             MTLSize(width: T3, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
 
         // word boundary head: the projector
-        gemm("align boundary", encGemm, x: h18, w: encW, b: encB, out: encProj, M: T3, N: H, K: D)
+        gemm("align boundary", encGemm, x: boundaryInput, w: encW, b: encB, out: encProj, M: T3, N: H, K: D)
         e = pass.begin("align boundary")
         e.setComputePipelineState(expandPipe)
         e.setBuffer(encProj, offset: 0, index: 0)

@@ -97,7 +97,7 @@ extension Model {
         for (name, entry) in entries {
             let bytes: Int
             switch entry.dtype {
-            case "f32", "f16", "i8":
+            case "f32", "f16", "i8", "u8":
                 let size = entry.dtype == "f32" ? 4 : entry.dtype == "f16" ? 2 : 1
                 var prod = size
                 for dim in entry.shape {
@@ -107,7 +107,7 @@ extension Model {
                     prod = next
                 }
                 bytes = prod
-            case "q4":
+            case "q4", "q4b16":
                 guard entry.shape.count == 2, entry.shape[0] > 0, entry.shape[1] > 0, entry.shape[1] % 32 == 0 else {
                     throw fail("\(name) has invalid q4 shape \(entry.shape)")
                 }
@@ -129,7 +129,13 @@ extension Model {
         func checkQuantScale(_ name: String, entry: Entry) throws {
             let sName = name + ".s"
             guard let sEntry = entries[sName] else { throw fail("missing scale tensor \(sName)") }
-            if entry.dtype == "i8" {
+            if entry.dtype == "i8" || entry.dtype == "q4b16" {
+                if entry.dtype == "q4b16" {
+                    let blocks = entries[name + ".blocks"]
+                    guard blocks?.dtype == "u8", blocks?.shape == [entry.shape[0], entry.shape[1] / 16] else {
+                        throw fail("invalid 16-weight block scales for \(name)")
+                    }
+                }
                 guard sEntry.dtype == "f32", sEntry.shape == [entry.shape[0]] else {
                     throw fail("\(sName) is \(sEntry.dtype) \(sEntry.shape), expected f32 [\([entry.shape[0]][0])]")
                 }
@@ -142,9 +148,11 @@ extension Model {
         }
 
         // Every tensor the engine reads must be there, with the shape and type it reads it as.
+        // Only expand matrices from the validated architecture, never arbitrary extra entries.
+        var compactNames = Set(entries.compactMap { $0.value.dtype == "q4b16" ? $0.key : nil })
         for (pattern, want) in Layout.tensors(e, d) {
             let layers = pattern.hasPrefix("enc.N.") ? e.layers : pattern.hasPrefix("dec.N.") ? d.layers : 1
-            let allowEncQ8 = pattern.hasPrefix("enc.N.") && want.dtype == "f16"
+            let allowEncQuant = pattern.hasPrefix("enc.N.") && want.dtype == "f16"
             let allowDecQuant = pattern.hasPrefix("dec.N.") && want.dtype == "f16" && !pattern.hasSuffix("cross.kv.w")
             var layer0Type = ""
             for layer in 0..<layers {
@@ -154,13 +162,14 @@ extension Model {
                 guard let entry = entries[name] else { throw fail("missing tensor \(name)") }
                 let dtypeOK =
                     entry.dtype == want.dtype
-                    || (allowEncQ8 && entry.dtype == "i8")
+                    || (allowEncQuant && (entry.dtype == "i8" || entry.dtype == "q4b16"))
                     || (allowDecQuant && (entry.dtype == "i8" || entry.dtype == "q4"))
                 guard entry.shape == want.shape, dtypeOK
                 else { throw fail("\(name) is \(entry.dtype) \(entry.shape), expected \(want.dtype) \(want.shape)") }
-                if entry.dtype == "i8" || entry.dtype == "q4" {
+                if entry.dtype == "i8" || entry.dtype == "q4" || entry.dtype == "q4b16" {
                     try checkQuantScale(name, entry: entry)
                 }
+                if entry.dtype == "q4b16" { compactNames.remove(name) }
                 // A decoder matrix must be stored the same way in every layer. The engine sizes each step's dispatches
                 // once, from layer 0 (CohereMetalEngine.initIndirectArgs), and int8 and 4-bit matrices cover different numbers of
                 // rows per threadgroup: a layer stored differently would have only some of its rows computed.
@@ -175,6 +184,8 @@ extension Model {
                 }
             }
         }
+
+        guard compactNames.isEmpty else { throw fail("unexpected compact weights outside the encoder") }
 
         // Optional untied or pre-quantized output head (`dec.head.w`): when absent, `dec.embed` is used.
         if let headEntry = entries["dec.head.w"] {
