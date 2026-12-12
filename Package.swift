@@ -24,6 +24,7 @@ let package = Package(
         .target(
             name: "FluidAudio",
             dependencies: [
+                "CohereV2Metal",
                 "FastClusterWrapper",
                 "MachTaskSelfWrapper",
                 .product(name: "Tokenizers", package: "swift-transformers"),
@@ -32,6 +33,14 @@ let package = Package(
             exclude: [
                 "Frameworks"
             ]
+        ),
+        // Cohere v2 on hand-written Metal kernels, ported from cohere-metal (MIT; see Sources/CohereV2Metal/PROVENANCE.md).
+        .target(
+            name: "CohereV2Metal",
+            path: "Sources/CohereV2Metal",
+            exclude: ["LICENSE", "PROVENANCE.md"],
+            resources: [.copy("Kernels.metal"), .copy("Alignment.metal")],
+            swiftSettings: [.swiftLanguageMode(.v5)]
         ),
         .target(
             name: "FastClusterWrapper",
@@ -46,7 +55,7 @@ let package = Package(
         .executableTarget(
             name: "FluidAudioCLI",
             dependencies: [
-                "FluidAudio",
+                "FluidAudio"
             ],
             path: "Sources/FluidAudioCLI",
             exclude: ["README.md"],
@@ -57,7 +66,12 @@ let package = Package(
         .testTarget(
             name: "FluidAudioTests",
             dependencies: [
+                "CohereV2Metal",
                 "FluidAudio",
+            ],
+            resources: [
+                .copy("ASR/LongAudio/cases.jsonl"),
+                .copy("ASR/CohereV2/aligner_cases.json"),
             ]
         ),
     ],

@@ -4,12 +4,15 @@ import Foundation
 /// Runs a contiguous sequence of compiled encoder pieces on one actor, without a model subclass.
 public actor ParakeetSplitEncoder {
     private let pieces: [MLModel]
+    private let subsampler: ConvSubsampler?
     public nonisolated let inputFeatureNames: [String]
     public nonisolated let outputShape: [Int]
 
-    private init(pieces: [MLModel]) {
+    private init(pieces: [MLModel], subsampler: ConvSubsampler?) {
         self.pieces = pieces
-        self.inputFeatureNames = pieces[0].modelDescription.inputDescriptionsByName.keys.sorted()
+        self.subsampler = subsampler
+        self.inputFeatureNames =
+            subsampler == nil ? pieces[0].modelDescription.inputDescriptionsByName.keys.sorted() : ["mel", "mel_length"]
         self.outputShape =
             pieces.last?.modelDescription.outputDescriptionsByName["encoder"]?
             .multiArrayConstraint?.shape.map(\.intValue) ?? []
@@ -40,6 +43,16 @@ public actor ParakeetSplitEncoder {
     static func load(
         urls: [URL], configuration: MLModelConfiguration, hiddenSize: Int
     ) async throws -> ParakeetSplitEncoder {
+        let subsamplerURL = urls[0].deletingLastPathComponent().appendingPathComponent("Subsampler.bin")
+        let subsampler: ConvSubsampler?
+        if FileManager.default.fileExists(atPath: subsamplerURL.path) {
+            guard let loaded = ConvSubsampler(url: subsamplerURL) else {
+                throw AsrModelsError.loadingFailed("Subsampler.bin is unreadable")
+            }
+            subsampler = loaded
+        } else {
+            subsampler = nil
+        }
         var pieces: [MLModel] = []
         for url in urls {
             try Task.checkCancellation()
@@ -47,21 +60,21 @@ public actor ParakeetSplitEncoder {
         }
         try Task.checkCancellation()
         guard let first = pieces.first, let last = pieces.last,
-            first.modelDescription.inputDescriptionsByName["mel"] != nil,
+            first.modelDescription.inputDescriptionsByName[subsampler == nil ? "mel" : "hidden_in"] != nil,
             first.modelDescription.inputDescriptionsByName["mel_length"] != nil,
             last.modelDescription.outputDescriptionsByName["encoder_length"] != nil,
             let shape = last.modelDescription.outputDescriptionsByName["encoder"]?.multiArrayConstraint?.shape,
             shape.count == 3, shape[1].intValue == hiddenSize
         else { throw AsrModelsError.loadingFailed("Split encoder does not match the selected Parakeet contract") }
         for (index, piece) in pieces.enumerated() {
-            if index > 0, piece.modelDescription.inputDescriptionsByName["hidden_in"] == nil {
+            if index > 0 || subsampler != nil, piece.modelDescription.inputDescriptionsByName["hidden_in"] == nil {
                 throw AsrModelsError.loadingFailed("Split encoder piece is missing hidden_in")
             }
             if index < pieces.count - 1, piece.modelDescription.outputDescriptionsByName["hidden_out"] == nil {
                 throw AsrModelsError.loadingFailed("Split encoder piece is missing hidden_out")
             }
         }
-        return ParakeetSplitEncoder(pieces: pieces)
+        return ParakeetSplitEncoder(pieces: pieces, subsampler: subsampler)
     }
 
     /// Synchronous Core ML calls inside the actor prevent overlapping piece chains.
@@ -72,6 +85,15 @@ public actor ParakeetSplitEncoder {
             throw AsrModelsError.loadingFailed("Split encoder input is missing mel_length")
         }
         var nextInput = input
+        if let subsampler {
+            guard let mel = input.featureValue(for: "mel")?.multiArrayValue,
+                let length = melLength.multiArrayValue, length.count > 0
+            else { throw AsrModelsError.loadingFailed("Split encoder input is missing mel") }
+            let hidden = try autoreleasepool { try subsampler.run(mel: mel, validFrames: length[0].intValue) }
+            nextInput = try MLDictionaryFeatureProvider(dictionary: [
+                "hidden_in": MLFeatureValue(multiArray: hidden), "mel_length": melLength,
+            ])
+        }
         var output: MLFeatureProvider = input
         for (index, piece) in pieces.enumerated() {
             try Task.checkCancellation()

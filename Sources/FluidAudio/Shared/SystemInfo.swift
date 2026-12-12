@@ -111,27 +111,26 @@ public enum SystemInfo {
     #if canImport(Darwin)
     /// Returns the current resident memory usage for this process, if available.
     public static func currentResidentMemoryBytes() -> UInt64? {
-        var info = task_vm_info_data_t()
-        var count =
-            mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size)
-            / mach_msg_type_number_t(MemoryLayout<natural_t>.size)
-
-        let result = withUnsafeMutablePointer(to: &info) {
-            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                task_info(
-                    get_current_task_port(),
-                    task_flavor_t(TASK_VM_INFO),
-                    $0,
-                    &count)
-            }
-        }
-
-        guard result == KERN_SUCCESS else { return nil }
-        return info.resident_size
+        self.taskVMInfo()?.resident_size
     }
 
     /// Returns the peak resident memory usage for this process, if available.
     public static func peakResidentMemoryBytes() -> UInt64? {
+        self.taskVMInfo()?.resident_size_peak
+    }
+
+    /// Returns the memory the system charges to this process (`phys_footprint`, what Xcode and jetsam report),
+    /// including GPU and Neural Engine buffers, if available.
+    public static func physicalFootprintBytes() -> UInt64? {
+        self.taskVMInfo()?.phys_footprint
+    }
+
+    /// Returns the peak of `physicalFootprintBytes()` over the life of this process, if available.
+    public static func peakPhysicalFootprintBytes() -> UInt64? {
+        self.taskVMInfo().map { UInt64(clamping: $0.ledger_phys_footprint_peak) }
+    }
+
+    private static func taskVMInfo() -> task_vm_info_data_t? {
         var info = task_vm_info_data_t()
         var count =
             mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size)
@@ -148,7 +147,7 @@ public enum SystemInfo {
         }
 
         guard result == KERN_SUCCESS else { return nil }
-        return info.resident_size_peak
+        return info
     }
     #endif
 
