@@ -505,8 +505,8 @@ constant bool GATED_ = is_function_constant_defined(GATED) ? GATED : false;
 
 inline bool skip_step(device const DecState *st) { return GATED_ && st->done; }
 
-// Decoder rows fed per step at most (the prompt is 6 tokens).
-constant int MAX_ROWS = 8;
+// Decoder rows fed per step at most (the prompt is 6 tokens; batched draft verification uses up to 16).
+constant int MAX_ROWS = 16;
 
 // ---------------------------------------------------------------------------------------------------------------------
 // RMSNorm of fp32 rows into fp16 rows (the input of the next matrix multiply).
@@ -635,28 +635,58 @@ inline float lane_sum(float v)
 template <int GV_ROWS, int NV, int LANES = 32>
 inline void gemv_store(thread float (&acc)[GV_ROWS][NV], thread float (&acc2)[GV_ROWS][NV], thread float (&ss)[NV],
                        device void *out, constant GemvParams &p, int M, int row0, uint lane, uint slane,
-                       uint sg, uint nsg, uint tg, threadgroup ArgmaxPair *tgArg, float invPre = -1.0f,
-                       int banned = -1)
+                       uint sg, uint nsg, uint tg, threadgroup ArgmaxPair *tgArg, device const DecState *st,
+                       float invPre = -1.0f, int banned = -1)
 {
     if (EPI == EPI_ARGMAX) {
-        const float inv = SKIP_INV_ ? 1.0f : ((invPre >= 0.0f) ? invPre : (NORM_ ? rsqrt(lane_sum<LANES>(ss[0]) / p.K + p.eps) : 1.0f));
-        ArgmaxPair best = ARGMAX_NONE;
-        for (int r = 0; r < GV_ROWS; ++r) {
-            const float a = lane_sum<LANES>(acc[r][0]) * inv;
-            const int n = row0 + r;
-            if (slane == 0 && n < p.N && n != banned) best = argmax_merge(best, { a, n, 1.0f });
-        }
-        for (int off = 16; off >= LANES; off >>= 1) best = argmax_merge(best, argmax_shuffle_down(best, off));
-        if (nsg == 1) {
-            if (lane == 0) ((device ArgmaxPair *)out)[tg] = best;
+        if (NV == 1) {
+            const float inv = SKIP_INV_ ? 1.0f : ((invPre >= 0.0f) ? invPre : (NORM_ ? rsqrt(lane_sum<LANES>(ss[0]) / p.K + p.eps) : 1.0f));
+            ArgmaxPair best = ARGMAX_NONE;
+            for (int r = 0; r < GV_ROWS; ++r) {
+                const float a = lane_sum<LANES>(acc[r][0]) * inv;
+                const int n = row0 + r;
+                if (slane == 0 && n < p.N && n != banned) best = argmax_merge(best, { a, n, 1.0f });
+            }
+            for (int off = 16; off >= LANES; off >>= 1) best = argmax_merge(best, argmax_shuffle_down(best, off));
+            if (nsg == 1) {
+                if (lane == 0) ((device ArgmaxPair *)out)[tg] = best;
+                return;
+            }
+            if (lane == 0) tgArg[sg] = best;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0) {
+                ArgmaxPair v = lane < nsg ? tgArg[lane] : ARGMAX_NONE;
+                for (int off = 4; off > 0; off >>= 1) v = argmax_merge(v, argmax_shuffle_down(v, off));
+                if (lane == 0) ((device ArgmaxPair *)out)[tg] = v;
+            }
             return;
         }
-        if (lane == 0) tgArg[sg] = best;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0) {
-            ArgmaxPair v = lane < nsg ? tgArg[lane] : ARGMAX_NONE;
-            for (int off = 4; off > 0; off >>= 1) v = argmax_merge(v, argmax_shuffle_down(v, off));
-            if (lane == 0) ((device ArgmaxPair *)out)[tg] = v;
+        const int pg = int(nsg) * (32 / LANES) * GV_ROWS;
+        const int numGroups = (p.N + pg - 1) / pg;
+        for (int v = 0; v < NV; ++v) {
+            if (v >= M) break;
+            const int rowPos = st->pos - (M - 1) + v;
+            const int rowBanned = (rowPos == st->promptLen - 1) ? st->firstBanned : -1;
+            const float inv = SKIP_INV_ ? 1.0f : (NORM_ ? rsqrt(lane_sum<LANES>(ss[v]) / p.K + p.eps) : 1.0f);
+            ArgmaxPair best = ARGMAX_NONE;
+            for (int r = 0; r < GV_ROWS; ++r) {
+                const float a = lane_sum<LANES>(acc[r][v]) * inv;
+                const int n = row0 + r;
+                if (slane == 0 && n < p.N && n != rowBanned) best = argmax_merge(best, { a, n, 1.0f });
+            }
+            for (int off = 16; off >= LANES; off >>= 1) best = argmax_merge(best, argmax_shuffle_down(best, off));
+            if (nsg == 1) {
+                if (lane == 0) ((device ArgmaxPair *)out)[v * numGroups + tg] = best;
+            } else {
+                if (lane == 0) tgArg[sg] = best;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg == 0) {
+                    ArgmaxPair m = lane < nsg ? tgArg[lane] : ARGMAX_NONE;
+                    for (int off = 4; off > 0; off >>= 1) m = argmax_merge(m, argmax_shuffle_down(m, off));
+                    if (lane == 0) ((device ArgmaxPair *)out)[v * numGroups + tg] = m;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
         }
         return;
     }
@@ -738,45 +768,45 @@ kernel void gemv_q8(device const char *W [[buffer(0)]],
             }
         } else {
             for (int k = lane * 16; k < p.K; k += 512) {
-                float4 nw0, nw1, nw2, nw3;
-                if (NORM_) {
-                    device const float4 *nw = (device const float4 *)(normW + k);
-                    nw0 = nw[0]; nw1 = nw[1]; nw2 = nw[2]; nw3 = nw[3];
-                }
                 uint4 wg[GV_ROWS], wu[GV_ROWS];
                 _Pragma("unroll")
                 for (int r = 0; r < GV_ROWS; ++r) {
                     const int row = row0 + r;
-                    wg[r] = *(device const uint4 *)(W + row * p.K + k);
-                    if (paired) wu[r] = *(device const uint4 *)(W + (row + p.N) * p.K + k);
+                    if (row < p.N) {
+                        wg[r] = *(device const uint4 *)(W + row * p.K + k);
+                        if (paired) wu[r] = *(device const uint4 *)(W + (row + p.N) * p.K + k);
+                    }
                 }
+                device const float4 *nw = NORM_ ? (device const float4 *)(normW + k) : nullptr;
                 for (int v = 0; v < NV; ++v) {
                     if (v >= M) break;
-                    float4 x0, x1, x2, x3;
-                    if (NORM_) {
-                        device const float4 *xf = (device const float4 *)((device const float *)xin + v * p.K + k);
-                        x0 = xf[0]; x1 = xf[1]; x2 = xf[2]; x3 = xf[3];
-                        ss[v] += dot(x0, x0) + dot(x1, x1) + dot(x2, x2) + dot(x3, x3);
-                        x0 *= nw0; x1 *= nw1; x2 *= nw2; x3 *= nw3;
-                    } else {
-                        device const half4 *xh = (device const half4 *)((device const half *)xin + v * p.K + k);
-                        x0 = float4(xh[0]); x1 = float4(xh[1]); x2 = float4(xh[2]); x3 = float4(xh[3]);
-                    }
+                    device const float4 *xf = NORM_ ? (device const float4 *)((device const float *)xin + v * p.K + k) : nullptr;
+                    device const half4 *xh = NORM_ ? nullptr : (device const half4 *)((device const half *)xin + v * p.K + k);
                     _Pragma("unroll")
-                    for (int r = 0; r < GV_ROWS; ++r) {
-                        const uint4 w = wg[r];
-                        acc[r][v] += dot(float4(as_type<char4>(w.x)), x0) + dot(float4(as_type<char4>(w.y)), x1)
-                                   + dot(float4(as_type<char4>(w.z)), x2) + dot(float4(as_type<char4>(w.w)), x3);
-                        if (paired) {
-                            const uint4 w2 = wu[r];
-                            acc2[r][v] += dot(float4(as_type<char4>(w2.x)), x0) + dot(float4(as_type<char4>(w2.y)), x1)
-                                        + dot(float4(as_type<char4>(w2.z)), x2) + dot(float4(as_type<char4>(w2.w)), x3);
+                    for (int i = 0; i < 4; ++i) {
+                        float4 xi;
+                        if (NORM_) {
+                            xi = xf[i];
+                            if (!(EPI == EPI_ARGMAX && SKIP_INV_)) ss[v] += dot(xi, xi);
+                            xi *= nw[i];
+                        } else {
+                            xi = float4(xh[i]);
+                        }
+                        _Pragma("unroll")
+                        for (int r = 0; r < GV_ROWS; ++r) {
+                            const uint wi = (i == 0) ? wg[r].x : (i == 1) ? wg[r].y : (i == 2) ? wg[r].z : wg[r].w;
+                            acc[r][v] += dot(float4(as_type<char4>(wi)), xi);
+                            if (paired) {
+                                const uint wui = (i == 0) ? wu[r].x : (i == 1) ? wu[r].y : (i == 2) ? wu[r].z : wu[r].w;
+                                acc2[r][v] += dot(float4(as_type<char4>(wui)), xi);
+                            }
                         }
                     }
                 }
             }
             _Pragma("unroll")
             for (int r = 0; r < GV_ROWS; ++r) {
+                if (row0 + r >= p.N) continue;
                 const float sg_s = rowScale[row0 + r];
                 const float su_s = paired ? rowScale[row0 + r + p.N] : 0.0f;
                 for (int v = 0; v < NV; ++v) {
@@ -787,7 +817,7 @@ kernel void gemv_q8(device const char *W [[buffer(0)]],
             }
         }
     }
-    gemv_store<GV_ROWS, NV>(acc, acc2, ss, out, p, M, row0, lane, lane, sg, nsg, tg, tgArg, -1.0f, banned_token(st));
+    gemv_store<GV_ROWS, NV>(acc, acc2, ss, out, p, M, row0, lane, lane, sg, nsg, tg, tgArg, st, -1.0f, banned_token(st));
 }
 
 inline float q4_dot(uint4 w, thread const float4 *xv)
@@ -975,54 +1005,73 @@ kernel void gemv_q4(device const uint4 *W [[buffer(0)]],
             for (int r = 0; r < GV_ROWS; ++r) { acc[r][0] = a[r]; acc2[r][0] = a2[r]; }
             ss[0] = ss0;
         }
-        gemv_store<GV_ROWS, NV, LANES>(acc, acc2, ss, out, p, M, row0, lane, slane, sg, nsg, tg, tgArg, invPre,
+        gemv_store<GV_ROWS, NV, LANES>(acc, acc2, ss, out, p, M, row0, lane, slane, sg, nsg, tg, tgArg, st, invPre,
                                          banned_token(st));
     } else {
-        for (int g = slane; g < G; g += LANES) {
-            float4 nw[8];
-            if (NORM_) {
-                device const float4 *nwp = (device const float4 *)(normW + g * 32);
-                _Pragma("unroll")
-                for (int i = 0; i < 8; ++i) nw[i] = nwp[i];
-            }
-            uint4 wg[GV_ROWS], wu[GV_ROWS];
-            float2 mg[GV_ROWS], mu[GV_ROWS];
-            _Pragma("unroll")
-            for (int r = 0; r < GV_ROWS; ++r) {
-                const int row = row0 + r;
-                wg[r] = W[row * G + g];
-                mg[r] = float2(sm[row * G + g]);
-                if (paired) {
-                    wu[r] = W[(row + p.N) * G + g];
-                    mu[r] = float2(sm[(row + p.N) * G + g]);
-                }
-            }
-            for (int v = 0; v < NV; ++v) {
-                if (v >= M) break;
-                float4 xv[8];
-                if (NORM_) {
-                    device const float4 *xf = (device const float4 *)((device const float *)xin + v * p.K + g * 32);
-                    _Pragma("unroll")
-                    for (int i = 0; i < 8; ++i) { xv[i] = xf[i]; ss[v] += dot(xv[i], xv[i]); xv[i] *= nw[i]; }
-                } else {
-                    device const half4 *xh = (device const half4 *)((device const half *)xin + v * p.K + g * 32);
-                    _Pragma("unroll")
-                    for (int i = 0; i < 8; ++i) xv[i] = float4(xh[i]);
-                }
-                float4 xs4 = 0;
-                _Pragma("unroll")
-                for (int i = 0; i < 8; ++i) xs4 += xv[i];
-                const float xsum = xs4.x + xs4.y + xs4.z + xs4.w;
-                _Pragma("unroll")
-                for (int i = 4; i < 8; ++i) xv[i] *= 0.0625f;
+        if (activeRow) {
+            for (int g = slane; g < G; g += LANES) {
+                uint4 wg[GV_ROWS], wu[GV_ROWS];
+                float2 mg[GV_ROWS], mu[GV_ROWS];
                 _Pragma("unroll")
                 for (int r = 0; r < GV_ROWS; ++r) {
-                    acc[r][v] += mg[r].x * q4_dot(wg[r], xv) + mg[r].y * xsum;
-                    if (paired) acc2[r][v] += mu[r].x * q4_dot(wu[r], xv) + mu[r].y * xsum;
+                    const int row = row0 + r;
+                    if (row < p.N) {
+                        wg[r] = W[row * G + g];
+                        mg[r] = float2(sm[row * G + g]);
+                        if (paired) {
+                            wu[r] = W[(row + p.N) * G + g];
+                            mu[r] = float2(sm[(row + p.N) * G + g]);
+                        }
+                    }
+                }
+                device const float4 *nwp = NORM_ ? (device const float4 *)(normW + g * 32) : nullptr;
+                for (int v = 0; v < NV; ++v) {
+                    if (v >= M) break;
+                    device const float4 *xf = NORM_ ? (device const float4 *)((device const float *)xin + v * p.K + g * 32) : nullptr;
+                    device const half4 *xh = NORM_ ? nullptr : (device const half4 *)((device const half *)xin + v * p.K + g * 32);
+                    float4 xs4 = 0;
+                    float dotG[GV_ROWS], dotU[GV_ROWS];
+                    _Pragma("unroll")
+                    for (int r = 0; r < GV_ROWS; ++r) { dotG[r] = 0; dotU[r] = 0; }
+                    _Pragma("unroll")
+                    for (int i = 0; i < 4; ++i) {
+                        float4 xl, xh4;
+                        if (NORM_) {
+                            xl = xf[i];
+                            xh4 = xf[i + 4];
+                            if (needNormSS) ss[v] += dot(xl, xl) + dot(xh4, xh4);
+                            xl *= nwp[i];
+                            xh4 *= nwp[i + 4];
+                        } else {
+                            xl = float4(xh[i]);
+                            xh4 = float4(xh[i + 4]);
+                        }
+                        xs4 += xl + xh4;
+                        xh4 *= 0.0625f;
+                        _Pragma("unroll")
+                        for (int r = 0; r < GV_ROWS; ++r) {
+                            const uint wi = (i == 0) ? wg[r].x : (i == 1) ? wg[r].y : (i == 2) ? wg[r].z : wg[r].w;
+                            const uchar4 b = as_type<uchar4>(wi);
+                            dotG[r] += dot(float4(b & 15), xl) + dot(float4(b & 0xF0), xh4);
+                            if (paired) {
+                                const uint wui = (i == 0) ? wu[r].x : (i == 1) ? wu[r].y : (i == 2) ? wu[r].z : wu[r].w;
+                                const uchar4 bu = as_type<uchar4>(wui);
+                                dotU[r] += dot(float4(bu & 15), xl) + dot(float4(bu & 0xF0), xh4);
+                            }
+                        }
+                    }
+                    const float xsum = (xs4.x + xs4.y) + (xs4.z + xs4.w);
+                    _Pragma("unroll")
+                    for (int r = 0; r < GV_ROWS; ++r) {
+                        if (row0 + r < p.N) {
+                            acc[r][v] += mg[r].x * dotG[r] + mg[r].y * xsum;
+                            if (paired) acc2[r][v] += mu[r].x * dotU[r] + mu[r].y * xsum;
+                        }
+                    }
                 }
             }
         }
-        gemv_store<GV_ROWS, NV, LANES>(acc, acc2, ss, out, p, M, row0, lane, slane, sg, nsg, tg, tgArg, -1.0f,
+        gemv_store<GV_ROWS, NV, LANES>(acc, acc2, ss, out, p, M, row0, lane, slane, sg, nsg, tg, tgArg, st, -1.0f,
                                          banned_token(st));
     }
 }
@@ -1035,7 +1084,9 @@ template [[host_name("gemv_q8_r4")]] kernel void gemv_q8<4, 1>(device const char
     device const float *, device void *, constant GemvParams &, device const DecState *, device const float *, uint, uint, uint, uint);
 template [[host_name("gemv_q8_r8")]] kernel void gemv_q8<8, 1>(device const char *, device const void *,
     device const float *, device void *, constant GemvParams &, device const DecState *, device const float *, uint, uint, uint, uint);
-template [[host_name("gemv_q8_r1_rows")]] kernel void gemv_q8<1, 8>(device const char *, device const void *,
+template [[host_name("gemv_q8_r1_rows")]] kernel void gemv_q8<1, 16>(device const char *, device const void *,
+    device const float *, device void *, constant GemvParams &, device const DecState *, device const float *, uint, uint, uint, uint);
+template [[host_name("gemv_q8_r2_rows")]] kernel void gemv_q8<2, 16>(device const char *, device const void *,
     device const float *, device void *, constant GemvParams &, device const DecState *, device const float *, uint, uint, uint, uint);
 template [[host_name("gemv_q4_r1")]] kernel void gemv_q4<1, 1, 32>(device const uint4 *, device const void *,
     device const half2 *, device void *, constant GemvParams &, device const DecState *, device const float *, threadgroup float *, uint, uint, uint, uint);
@@ -1057,13 +1108,13 @@ template [[host_name("gemv_q4_l8_r2")]] kernel void gemv_q4<2, 1, 8>(device cons
     device const half2 *, device void *, constant GemvParams &, device const DecState *, device const float *, threadgroup float *, uint, uint, uint, uint);
 template [[host_name("gemv_q4_l8_r4")]] kernel void gemv_q4<4, 1, 8>(device const uint4 *, device const void *,
     device const half2 *, device void *, constant GemvParams &, device const DecState *, device const float *, threadgroup float *, uint, uint, uint, uint);
-template [[host_name("gemv_q4_r1_rows")]] kernel void gemv_q4<1, 8, 32>(device const uint4 *, device const void *,
+template [[host_name("gemv_q4_r1_rows")]] kernel void gemv_q4<1, 16, 32>(device const uint4 *, device const void *,
     device const half2 *, device void *, constant GemvParams &, device const DecState *, device const float *, threadgroup float *, uint, uint, uint, uint);
-template [[host_name("gemv_q4_r2_rows")]] kernel void gemv_q4<2, 8, 32>(device const uint4 *, device const void *,
+template [[host_name("gemv_q4_r2_rows")]] kernel void gemv_q4<2, 16, 32>(device const uint4 *, device const void *,
     device const half2 *, device void *, constant GemvParams &, device const DecState *, device const float *, threadgroup float *, uint, uint, uint, uint);
-template [[host_name("gemv_q4_l16_r1_rows")]] kernel void gemv_q4<1, 8, 16>(device const uint4 *, device const void *,
+template [[host_name("gemv_q4_l16_r1_rows")]] kernel void gemv_q4<1, 16, 16>(device const uint4 *, device const void *,
     device const half2 *, device void *, constant GemvParams &, device const DecState *, device const float *, threadgroup float *, uint, uint, uint, uint);
-template [[host_name("gemv_q4_l8_r1_rows")]] kernel void gemv_q4<1, 8, 8>(device const uint4 *, device const void *,
+template [[host_name("gemv_q4_l8_r1_rows")]] kernel void gemv_q4<1, 16, 8>(device const uint4 *, device const void *,
     device const half2 *, device void *, constant GemvParams &, device const DecState *, device const float *, threadgroup float *, uint, uint, uint, uint);
 
 // 4-bit quantisation of fp16 rows in groups of 32 (layout as gemv_q4 reads it), with each group's scale and offset from
@@ -2045,6 +2096,34 @@ kernel void dec_next(device const ArgmaxPair *pairs [[buffer(0)]],
     }
     ((device float4 *)x)[tid] = float4(((device const half4 *)(E + next * 1024))[tid]);
     if (tid == 0) st->pos = pos + 1;
+}
+
+// Batched draft-verification reduction: reduces partial ArgmaxPairs for each of M rows in parallel.
+// Grid (M, 1, 1) x 256 threads. Writes outTokens[row] and outLogProbs[row].
+kernel void dec_verify_reduce(device const ArgmaxPair *pairs [[buffer(0)]],
+                              device int *outTokens [[buffer(1)]],
+                              device float *outLogProbs [[buffer(2)]],
+                              constant int &numPairs [[buffer(3)]],
+                              uint row [[threadgroup_position_in_grid]],
+                              uint tid [[thread_position_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]],
+                              uint sg [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup ArgmaxPair bests[8];
+    const device ArgmaxPair *rowPairs = pairs + int(row) * numPairs;
+    ArgmaxPair best = ARGMAX_NONE;
+    for (int i = tid; i < numPairs; i += 256) best = argmax_merge(best, rowPairs[i]);
+    for (int off = 16; off > 0; off >>= 1) best = argmax_merge(best, argmax_shuffle_down(best, off));
+    if (lane == 0) bests[sg] = best;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        best = lane < 8 ? bests[lane] : ARGMAX_NONE;
+        for (int off = 4; off > 0; off >>= 1) best = argmax_merge(best, argmax_shuffle_down(best, off));
+        if (lane == 0) {
+            outTokens[row] = best.idx;
+            outLogProbs[row] = -log(best.sum);
+        }
+    }
 }
 
 // Research opt-in (--beam): exact argmax + top-2 margin from float[vocab] logits.

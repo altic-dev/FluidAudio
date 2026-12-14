@@ -114,21 +114,44 @@ extension CohereV2AsrManager {
     }
 
     /// Ends the live transcription and returns the final transcript of all the audio.
-    public func finishStream() throws -> CohereV2Transcription {
+    /// - Parameter timed: when `false` and the recording fits in one window (no closed windows to merge),
+    ///   skips the CTC and word-boundary timing heads (`words` stay empty) for lower dictation key-up latency.
+    public func finishStream(timed: Bool = true) throws -> CohereV2Transcription {
         guard var stream = self.stream else {
             throw CohereV2Error.predictionFailed("no live transcription; call startStream first")
         }
         self.stream = nil
         let runner = try self.loadedRunner()
         try self.commitClosedWindows(&stream, runner: runner)
+        let needTiming = timed || !stream.committed.isEmpty
+        if !needTiming {
+            if let preview = stream.preview,
+               preview.window.startSample == stream.openStart,
+               preview.window.endSample == stream.samples.count
+            {
+                return CohereV2Transcription(
+                    text: preview.window.text, words: [], windows: [preview.window], retries: [])
+            }
+            if stream.samples.count > stream.openStart {
+                let draft = stream.preview?.window.startSample == stream.openStart
+                    ? (stream.preview?.window.tokens ?? []) : []
+                let window = try runner.run(
+                    samples: Array(stream.samples[stream.openStart...]), startSample: stream.openStart,
+                    language: stream.language, mode: stream.mode, draft: draft, timed: false)
+                return CohereV2Transcription(text: window.text, words: [], windows: [window], retries: [])
+            }
+            return CohereV2Transcription(text: "", words: [], windows: [], retries: [])
+        }
         var windows = stream.committed
         if let final = try stream.reusableWindow(start: stream.openStart, end: stream.samples.count) {
             windows.append(final)
         } else if stream.samples.count > stream.openStart {
+            let draft = stream.preview?.window.startSample == stream.openStart
+                ? (stream.preview?.window.tokens ?? []) : []
             windows.append(
                 try runner.run(
                     samples: Array(stream.samples[stream.openStart...]), startSample: stream.openStart,
-                    language: stream.language, mode: stream.mode))
+                    language: stream.language, mode: stream.mode, draft: draft))
         }
         return try self.joined(
             windows: windows, samples: stream.samples, language: stream.language, mode: stream.mode,
@@ -145,11 +168,13 @@ extension CohereV2AsrManager {
             in: stream.samples, from: stream.openStart, options: plan)
         {
             let window = closed.window
+            let draft = stream.preview?.window.startSample == window.startSample
+                ? (stream.preview?.window.tokens ?? []) : []
             let transcript =
                 try stream.reusableWindow(start: window.startSample, end: window.endSample)
                 ?? runner.run(
                     samples: Array(stream.samples[window.startSample..<window.endSample]),
-                    startSample: window.startSample, language: stream.language, mode: stream.mode)
+                    startSample: window.startSample, language: stream.language, mode: stream.mode, draft: draft)
             stream.committed.append(transcript)
             stream.preview = nil
             stream.openStart = closed.nextStart

@@ -231,7 +231,7 @@ final class CohereV2WindowRunner<Network: CohereV2Network>: CohereV2WindowRunnin
             let reuse = self.timer != nil && self.network.supportsPreviewReuse
             return try self.decodeWindow(
                 samples: samples, startSample: startSample, language: language, mode: mode,
-                timingMode: .boundaryHead, draft: reuse ? [] : draft, timed: false, preview: reuse)
+                timingMode: .boundaryHead, draft: draft, timed: false, preview: reuse)
         }
     }
 
