@@ -66,8 +66,8 @@ final class CohereV2MetalNetwork: CohereV2Network {
     ) throws -> CohereV2Decoded {
         try self.checkCurrent(window)
         let decoded = try self.engine.decode(
-            prompt: prompt, T3: window.encoderFrames, firstBanned: options.speechOnly ? prompt.first : nil,
-            maxNew: options.maxTokens)
+            prompt: prompt, T3: window.encoderFrames, draft: draft,
+            firstBanned: options.speechOnly ? prompt.first : nil, maxNew: options.maxTokens)
         return CohereV2Decoded(
             tokens: decoded.ids, capped: decoded.hitCap, steps: decoded.steps, ended: decoded.ended,
             logProbs: options.scored ? decoded.logProbs : [])

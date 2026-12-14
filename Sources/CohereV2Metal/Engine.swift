@@ -37,9 +37,10 @@ public final class CohereMetalEngine {
     let encCosSin, decCosSin: MTLBuffer
     // decoder buffers
     let crossKV, crossKNW, xd, dqkv, dah, dq, dh, logits, cacheK, cacheV: MTLBuffer
-    let tokens, logProbs, state, indirectArgs: MTLBuffer
-    /// Decoder rows fed per step at most (Kernels.metal MAX_ROWS): the first step feeds the whole prompt.
-    static let maxRows = 8
+    let tokens, logProbs, state, indirectArgs, verifyTokens, verifyLogProbs: MTLBuffer
+    /// Decoder rows fed per step at most (Kernels.metal MAX_ROWS): the first step feeds the whole prompt,
+    /// and batched draft verification verifies up to 16 tokens per GPU pass.
+    static let maxRows = 16
     // The decoder's matrices re-packed at load (see quantizeDecoder), when the bundle stores fp16 decoder weights.
     var packed: MTLBuffer?
     /// The decoder roles that run at 4 bits; the rest run as int8. For a bundle that stores its decoder matrices already
@@ -151,14 +152,17 @@ public final class CohereMetalEngine {
         dah = try bp(R * DD * 2)
         dq = try bp(R * DD * 2)
         dh = try bp(R * cfg.decoder.ffn * 2)
-        // The head writes one 12-byte argmax pair per row group (at most one per vocabulary row).
-        logits = try bp(cfg.decoder.vocab * 12)
+        // The head writes one 12-byte argmax pair per row group (or R * numMultiGroups during batched verify).
+        let multiHeadGroups = (cfg.decoder.vocab + 7) / 8
+        logits = try bp(max(cfg.decoder.vocab, R * multiHeadGroups) * 12)
         cacheK = try bp(L * cfg.decoder.kv_heads * maxLen * cfg.decoder.head_dim * 2)
         cacheV = try bp(L * cfg.decoder.kv_heads * maxLen * cfg.decoder.head_dim * 2)
         tokens = try b(maxLen * 4)
         logProbs = try b(maxLen * 4)
         state = try b(32)
         indirectArgs = try b(16 * 12)
+        verifyTokens = try b(R * 4)
+        verifyLogProbs = try b(R * 4)
         func ropeTablePacked(_ positions: Int, _ headDim: Int, _ theta: Double) throws -> MTLBuffer {
             let half = headDim / 2
             var cs = [SIMD2<Float>](repeating: .zero, count: positions * half)
@@ -220,7 +224,7 @@ public final class CohereMetalEngine {
         let layers: [Layer]
         let head: Mat
         let embed, finalNorm: Int
-        let prep, selfAttn, selfAttnOne, crossAttn, next, embedRow: MTLComputePipelineState
+        let prep, selfAttn, selfAttnOne, crossAttn, next, embedRow, verifyReduce: MTLComputePipelineState
         let selfAttnThreads, crossAttnThreads, selfAttnOneThreads, selfAttnOneGroups: Int
     }
 
@@ -342,24 +346,27 @@ public final class CohereMetalEngine {
                 let pipeline = try gpu.pipeline(
                     kName, ints: [0: epi.rawValue, 7: Int32(K / 32)],
                     bools: [2: true, 4: norm, 5: choice.tgCache, 6: role == .head])
+                let headMulti = role == .head
                 let multiRow = try gpu.pipeline(
-                    "gemv_q4_r1_rows", ints: [0: epi.rawValue, 7: Int32(K / 32)],
+                    headMulti ? "gemv_q4_r2_rows" : "gemv_q4_r1_rows", ints: [0: epi.rawValue, 7: Int32(K / 32)],
                     bools: [2: true, 4: norm, 5: false, 6: false])
                 let tgBytes = choice.tgCache ? (16 * (K / 32 + 1) + K / 32 + 8) * 4 : 16
                 let perGroup = (threads / 32) * (32 / lanes) * r
                 return Mat(
                     wBuf: info.buf, q: q, s: sc, pipeline: pipeline, perGroup: perGroup, threads: threads,
                     tgBytes: tgBytes,
-                    multiRow: multiRow, multiPerGroup: 8, multiThreads: 256)
+                    multiRow: multiRow, multiPerGroup: headMulti ? 16 : 8, multiThreads: 256)
             } else {
                 let r = rowChoice[role] ?? Self.q8Rows(for: role, profile: gpu.profile, decoderLayers: dc.layers)
                 let pipeline = try gpu.pipeline(
                     "gemv_q8_r\(r)", ints: [0: epi.rawValue], bools: [2: true, 4: norm, 6: role == .head])
+                let headMulti = role == .head
                 let multiRow = try gpu.pipeline(
-                    "gemv_q8_r1_rows", ints: [0: epi.rawValue], bools: [2: true, 4: norm, 6: false])
+                    headMulti ? "gemv_q8_r2_rows" : "gemv_q8_r1_rows", ints: [0: epi.rawValue],
+                    bools: [2: true, 4: norm, 6: false])
                 return Mat(
                     wBuf: info.buf, q: q, s: sc, pipeline: pipeline, perGroup: 8 * r, threads: 256, tgBytes: 16,
-                    multiRow: multiRow, multiPerGroup: 8, multiThreads: 256)
+                    multiRow: multiRow, multiPerGroup: headMulti ? 16 : 8, multiThreads: 256)
             }
         }
         let cacheStride = dc.kv_heads * maxLen * dc.head_dim * 2
@@ -381,6 +388,7 @@ public final class CohereMetalEngine {
             prep: try gpu.pipeline("dec_prep"), selfAttn: try gpu.pipeline("dec_self_attn"),
             selfAttnOne: try gpu.pipeline("dec_self_attn_one"), crossAttn: try gpu.pipeline("dec_cross_attn"),
             next: try gpu.pipeline("dec_next"), embedRow: try gpu.pipeline("dec_embed"),
+            verifyReduce: try gpu.pipeline("dec_verify_reduce"),
             selfAttnThreads: 128, crossAttnThreads: 256,
             selfAttnOneThreads: 256, selfAttnOneGroups: dc.heads)
     }
@@ -581,7 +589,7 @@ public final class CohereMetalEngine {
     /// log-probability of each predicted token (the end token's last when it was reached), the positions fed, whether
     /// the end token was reached, and whether positions ran out first.
     public func decode(
-        prompt: [Int], T3: Int, firstBanned: Int? = nil, maxNew: Int? = nil
+        prompt: [Int], T3: Int, draft: [Int] = [], firstBanned: Int? = nil, maxNew: Int? = nil
     ) throws -> (
         ids: [Int], logProbs: [Float], steps: Int, ended: Bool, hitCap: Bool
     ) {
@@ -600,6 +608,10 @@ public final class CohereMetalEngine {
         }
         if let maxNew, maxNew < 1 { throw EngineError.badModel("maxNew must be at least 1, not \(maxNew)") }
         let limit = min(maxLen, prompt.count + (maxNew ?? maxLen))
+        if !draft.isEmpty {
+            return try decodeDrafted(
+                prompt: prompt, T3: T3, draft: draft, firstBanned: firstBanned, limit: limit)
+        }
         let tok = tokens.contents().assumingMemoryBound(to: Int32.self)
         for (i, id) in prompt.enumerated() { tok[i] = Int32(id) }
         let st = state.contents().assumingMemoryBound(to: Int32.self)
@@ -655,6 +667,267 @@ public final class CohereMetalEngine {
         let hitCap = !ended && !ids.isEmpty && limit == maxLen
         let steps = prompt.count + ids.count - (ended ? 0 : 1)
         return (ids, scores, steps, ended, hitCap)
+    }
+
+    /// Batched greedy draft verification: checks up to `maxRows` tokens per Metal pass over the decoder
+    /// weights, keeping the exact longest matching prefix plus the model's own bonus next token, then
+    /// hands off seamlessly to the pipelined 1-token tail loop once the draft is exhausted.
+    private func decodeDrafted(
+        prompt: [Int], T3: Int, draft: [Int], firstBanned: Int?, limit: Int
+    ) throws -> (
+        ids: [Int], logProbs: [Float], steps: Int, ended: Bool, hitCap: Bool
+    ) {
+        let tok = tokens.contents().assumingMemoryBound(to: Int32.self)
+        let st = state.contents().assumingMemoryBound(to: Int32.self)
+        let vTok = verifyTokens.contents().assumingMemoryBound(to: Int32.self)
+        let vLp = verifyLogProbs.contents().assumingMemoryBound(to: Float.self)
+        let lp = logProbs.contents().assumingMemoryBound(to: Float.self)
+
+        var sequence = prompt
+        var scores: [Float] = []
+        scores.reserveCapacity(min(limit - prompt.count, draft.count + 16))
+        var cached = 0
+        var guesses = ArraySlice(draft.filter { (0..<cfg.decoder.vocab).contains($0) })
+        var consecutiveMismatches = 0
+
+        while !guesses.isEmpty, cached < limit - 1 {
+            let decidedCount = sequence.count - cached
+            let maxFeedable = (limit - 1) - cached
+            let blockBudget = min(CohereMetalEngine.maxRows, maxFeedable)
+            let takeDraft = min(guesses.count, max(0, blockBudget - decidedCount))
+            if takeDraft == 0 && decidedCount < 2 {
+                break
+            }
+            let rows = decidedCount + takeDraft
+            for i in 0..<decidedCount {
+                tok[cached + i] = Int32(sequence[cached + i])
+            }
+            var draftSlice: [Int] = []
+            draftSlice.reserveCapacity(takeDraft)
+            for (i, token) in guesses.prefix(takeDraft).enumerated() {
+                tok[cached + decidedCount + i] = Int32(token)
+                draftSlice.append(token)
+            }
+
+            st[0] = Int32(cached + rows - 1)
+            st[1] = 0
+            st[2] = Int32(prompt.count)
+            st[3] = Int32(limit)
+            st[4] = Int32(cfg.eos)
+            st[5] = Int32(firstBanned ?? -1)
+
+            let firstPredictRow = decidedCount - 1
+            guard let cb = gpu.queue.makeCommandBuffer() else { throw EngineError.noGPU }
+            let pass = try Pass(cb)
+            encodeEmbedding(pass, rows: rows)
+            encodeVerifyBlock(pass, rows: rows, firstPredictRow: firstPredictRow, S: T3)
+            pass.end()
+            cb.commit()
+            cb.waitUntilCompleted()
+            if let error = cb.error { throw error }
+
+            var matchedAll = true
+            for r in firstPredictRow..<rows {
+                let predIdx = r - firstPredictRow
+                let predicted = Int(vTok[predIdx])
+                let score = vLp[predIdx]
+                let draftIdx = predIdx
+                scores.append(score)
+                if predicted == cfg.eos {
+                    let ids = Array(sequence.dropFirst(prompt.count))
+                    let steps = prompt.count + ids.count
+                    return (ids, scores, steps, true, false)
+                }
+                sequence.append(predicted)
+                if sequence.count >= limit {
+                    let ids = Array(sequence.dropFirst(prompt.count))
+                    let hitCap = !ids.isEmpty && limit == maxLen
+                    let steps = prompt.count + ids.count - 1
+                    return (ids, scores, steps, false, hitCap)
+                }
+                if draftIdx < takeDraft {
+                    if predicted != draftSlice[draftIdx] {
+                        cached += r + 1
+                        if draftIdx > 0 {
+                            consecutiveMismatches = 0
+                            // Keep checking past a single-token substitution (matching Core ML's draftedDecode).
+                            guesses = guesses.dropFirst(draftIdx + 1)
+                        } else {
+                            consecutiveMismatches += 1
+                            // If a 1-token insertion/substitution shifted the draft, try realigning once;
+                            // otherwise drop out to the fast pipelined 1-token tail loop.
+                            if consecutiveMismatches == 1,
+                               let nextOffset = guesses.dropFirst().prefix(3).firstIndex(of: predicted)
+                            {
+                                guesses = guesses[guesses.index(after: nextOffset)...]
+                            } else if consecutiveMismatches == 1 {
+                                guesses = guesses.dropFirst()
+                            } else {
+                                guesses = []
+                            }
+                        }
+                        matchedAll = false
+                        break
+                    }
+                }
+            }
+            if matchedAll {
+                consecutiveMismatches = 0
+                cached += rows
+                guesses = guesses.dropFirst(takeDraft)
+                // Row `rows - 1` already predicted the bonus token `sequence.last`; advance `guesses` past it
+                // so the next block feeds `[bonus, draft[takeDraft + 1], ...]` instead of duplicating `bonus`.
+                if let bonus = sequence.last, !guesses.isEmpty {
+                    if guesses.first == bonus {
+                        guesses = guesses.dropFirst()
+                    } else if let nextOffset = guesses.dropFirst().prefix(3).firstIndex(of: bonus) {
+                        guesses = guesses[guesses.index(after: nextOffset)...]
+                    } else {
+                        guesses = guesses.dropFirst()
+                    }
+                }
+            }
+        }
+
+        // Tail handoff: feed remaining uncached decided token(s) into the existing pipelined 8-step loop.
+        let remainingNew = limit - sequence.count
+        guard remainingNew > 0 else {
+            let ids = Array(sequence.dropFirst(prompt.count))
+            let hitCap = !ids.isEmpty && limit == maxLen
+            let steps = prompt.count + ids.count - 1
+            return (ids, scores, steps, false, hitCap)
+        }
+        let tailRows = sequence.count - cached
+        for i in 0..<tailRows {
+            tok[cached + i] = Int32(sequence[cached + i])
+        }
+        st[0] = Int32(sequence.count - 1)
+        st[1] = 0
+        st[2] = Int32(prompt.count)
+        st[3] = Int32(limit)
+        st[4] = Int32(cfg.eos)
+        st[5] = Int32(firstBanned ?? -1)
+
+        guard let cb = gpu.queue.makeCommandBuffer() else { throw EngineError.noGPU }
+        let pass = try Pass(cb)
+        encodeEmbedding(pass, rows: tailRows)
+        pass.end()
+        cb.commit()
+
+        initIndirectArgs(idle: false)
+        var encodedSteps = 0
+        var inflight: [MTLCommandBuffer] = [cb]
+        defer { for c in inflight { c.waitUntilCompleted() } }
+        while encodedSteps < remainingNew && st[1] == 0 {
+            while inflight.count >= 2 {
+                let done = inflight.removeFirst()
+                done.waitUntilCompleted()
+                if let error = done.error { throw error }
+            }
+            if st[1] != 0 { break }
+            let n = min(8, remainingNew - encodedSteps)
+            guard let cbStep = gpu.queue.makeCommandBuffer() else { throw EngineError.noGPU }
+            let stepPass = try Pass(cbStep)
+            encodeSteps(stepPass, count: n, S: T3, firstRows: encodedSteps == 0 ? tailRows : 1)
+            stepPass.end()
+            cbStep.commit()
+            inflight.append(cbStep)
+            encodedSteps += n
+        }
+        for c in inflight {
+            c.waitUntilCompleted()
+            if let error = c.error { throw error }
+        }
+        let tailStart = sequence.count
+        let count = min(Int(st[0]) + 2, limit)
+        var tailIds = tailStart < count ? (tailStart..<count).map { Int(tok[$0]) } : []
+        let tailScores = tailStart < count ? (tailStart..<count).map { lp[$0] } : []
+        let ended = tailIds.last == cfg.eos
+        if ended { tailIds.removeLast() }
+        let ids = Array(sequence.dropFirst(prompt.count)) + tailIds
+        scores.append(contentsOf: tailScores)
+        let hitCap = !ended && !ids.isEmpty && limit == maxLen
+        let steps = prompt.count + ids.count - (ended ? 0 : 1)
+        return (ids, scores, steps, ended, hitCap)
+    }
+
+    /// Runs all decoder layers for `rows` tokens (`2...maxRows`) + multi-row LM head and `dec_verify_reduce`
+    /// only for the rows that actually predict tokens (`firstPredictRow..<rows`).
+    private func encodeVerifyBlock(_ pass: Pass, rows: Int, firstPredictRow: Int, S: Int) {
+        let dc = cfg.decoder
+        let DD = dc.dim
+        let qkvN = (dc.heads + 2 * dc.kv_heads) * dc.head_dim
+        var sBytes = Int32(S)
+        var eps = Float(dc.eps)
+        var maxT3Bytes = Int32(maxT3)
+        var M = Int32(rows)
+        let headRows = rows - firstPredictRow
+        var numHeadMultiPairs = Int32((dc.vocab + dec.head.multiPerGroup - 1) / dec.head.multiPerGroup)
+        let selfAttnSize = MTLSize(width: dec.selfAttnThreads, height: 1, depth: 1)
+        let crossAttnSize = MTLSize(width: dec.crossAttnThreads, height: 1, depth: 1)
+        let heads = MTLSize(width: dc.heads, height: rows, depth: 1)
+        var bound = BoundState()
+        for (li, l) in dec.layers.enumerated() {
+            if skipDecLayers.contains(li) { continue }
+            gemv(
+                pass, "gemv qkv (norm)", l.qkv, x: xd, out: dqkv, N: qkvN, K: DD, rows: rows, norm: l.inputNorm,
+                bound: &bound)
+            var e = pass.begin("dec_prep")
+            e.setComputePipelineState(dec.prep)
+            bound.bind(e, dqkv, offset: 0, index: 0)
+            bound.bind(e, model.buffer, offset: l.qNorm, index: 1)
+            bound.bind(e, model.buffer, offset: l.kNorm, index: 2)
+            bound.bind(e, decCosSin, offset: 0, index: 3)
+            bound.bind(e, cacheK, offset: l.cache, index: 4)
+            bound.bind(e, cacheV, offset: l.cache, index: 5)
+            bound.bind(e, state, offset: 0, index: 6)
+            bound.bytes(e, &eps, length: 4, index: 7)
+            bound.bytes(e, &M, length: 4, index: 8)
+            e.dispatchThreadgroups(
+                MTLSize(width: dc.heads + dc.kv_heads, height: rows, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+            e = pass.begin("dec_self_attn")
+            e.setComputePipelineState(dec.selfAttn)
+            bound.bind(e, dqkv, offset: 0, index: 0)
+            bound.bind(e, cacheK, offset: l.cache, index: 1)
+            bound.bind(e, cacheV, offset: l.cache, index: 2)
+            bound.bind(e, dah, offset: 0, index: 3)
+            bound.bind(e, state, offset: 0, index: 4)
+            bound.bytes(e, &M, length: 4, index: 5)
+            e.dispatchThreadgroups(heads, threadsPerThreadgroup: selfAttnSize)
+            gemv(pass, "gemv self.o", l.selfO, x: dah, out: xd, N: DD, K: DD, rows: rows, bound: &bound)
+            gemv(
+                pass, "gemv cross.q (norm)", l.crossQ, x: xd, out: dq, N: DD, K: DD, rows: rows, norm: l.crossNorm,
+                bound: &bound)
+            e = pass.begin("dec_cross_attn")
+            e.setComputePipelineState(dec.crossAttn)
+            bound.bind(e, dq, offset: 0, index: 0)
+            bound.bind(e, model.buffer, offset: l.crossQNorm, index: 1)
+            bound.bind(e, crossKV, offset: l.crossKV, index: 2)
+            bound.bind(e, dah, offset: 0, index: 3)
+            bound.bind(e, state, offset: 0, index: 4)
+            bound.bytes(e, &sBytes, length: 4, index: 5)
+            bound.bytes(e, &eps, length: 4, index: 6)
+            bound.bytes(e, &maxT3Bytes, length: 4, index: 7)
+            e.dispatchThreadgroups(heads, threadsPerThreadgroup: crossAttnSize)
+            gemv(pass, "gemv cross.o", l.crossO, x: dah, out: xd, N: DD, K: DD, rows: rows, bound: &bound)
+            gemv(
+                pass, "gemv gate-up (norm)", l.gateUp, x: xd, out: dh, N: dc.ffn, K: DD, rows: rows, norm: l.mlpNorm,
+                bound: &bound)
+            gemv(pass, "gemv down", l.down, x: dh, out: xd, N: DD, K: dc.ffn, rows: rows, bound: &bound)
+        }
+        gemv(
+            pass, "gemv head (verify)", dec.head, x: xd, xOffset: firstPredictRow * DD * 4, out: logits, N: dc.vocab,
+            K: DD, rows: headRows, norm: dec.finalNorm, bound: &bound)
+        let e = pass.begin("dec_verify_reduce")
+        e.setComputePipelineState(dec.verifyReduce)
+        bound.bind(e, logits, offset: 0, index: 0)
+        bound.bind(e, verifyTokens, offset: 0, index: 1)
+        bound.bind(e, verifyLogProbs, offset: 0, index: 2)
+        bound.bytes(e, &numHeadMultiPairs, length: 4, index: 3)
+        e.dispatchThreadgroups(
+            MTLSize(width: headRows, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
     }
 
     /// The timing heads of the last window encoded with `timed`, once its command buffer completed: CTC logits
@@ -1426,7 +1699,7 @@ public final class CohereMetalEngine {
             "sub_dw",
             "mel_frames", "mel_stats", "cross_kv_norm_transpose", "quantize_rows", "quantize_rows_q4",
             "dec_prep", "dec_self_attn", "dec_self_attn_one",
-            "dec_cross_attn", "dec_next", "dec_embed",
+            "dec_cross_attn", "dec_next", "dec_verify_reduce", "dec_embed",
         ] {
             _ = try gpu.pipeline(name)
         }
