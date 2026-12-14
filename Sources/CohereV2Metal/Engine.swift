@@ -43,6 +43,16 @@ public final class CohereMetalEngine {
     static let maxRows = 16
     // The decoder's matrices re-packed at load (see quantizeDecoder), when the bundle stores fp16 decoder weights.
     var packed: MTLBuffer?
+    // Pre-expanded int8 encoder weights when q4b16 weights are expanded once at load on high-RAM Macs.
+    var expandedEncoderWeights: MTLBuffer?
+    /// True when compact `q4b16` encoder weights were expanded once at load instead of per encode.
+    public private(set) var hasPreexpandedEncoderWeights = false
+    /// Minimum recommended GPU working set (32 GiB) for pre-expanding `q4b16` encoder weights at load.
+    public static let preexpandEncoderMinWorkingSetBytes: UInt64 = 32 * 1024 * 1024 * 1024
+    /// Tracks whether `melStats` currently holds the identity `(0, 1)` transform expected by `encode(features:)`.
+    private var melStatsIsIdentity = true
+    /// Latest committed encode command buffer; awaited before overwriting shared `audioBuf`/`melBuf`/`melStats`.
+    private var lastEncodeCommandBuffer: MTLCommandBuffer?
     /// The decoder roles that run at 4 bits; the rest run as int8. For a bundle that stores its decoder matrices already
     /// quantized this is what the bundle holds, whatever `int4` asked for at init.
     public private(set) var int4Roles: Set<Role> = []
@@ -57,8 +67,10 @@ public final class CohereMetalEngine {
     /// `rows`: rows per simdgroup in a role's matrix-vector product (tuning).
     /// `maxLen`: token positions (the prompt and every generated token, the last one never fed back).
     /// `timing`: load the word timestamp heads (needed for `encode(timed: true)`).
+    /// `preexpandEncoderWeights`: override automatic load-time `q4b16 -> i8` expansion (`nil` enables on >= 32 GiB working set).
     public init(
-        folder: URL, maxLen: Int, timing: Bool, int4: Set<Role> = Set(Role.allCases), rows: [Role: Int] = [:]
+        folder: URL, maxLen: Int, timing: Bool, int4: Set<Role> = Set(Role.allCases), rows: [Role: Int] = [:],
+        preexpandEncoderWeights: Bool? = nil
     )
         throws
     {
@@ -184,7 +196,8 @@ public final class CohereMetalEngine {
             throw EngineError.badModel("prompt longer than \(CohereMetalEngine.maxRows)")
         }
         encRefs = try resolveEncoder(
-            subConv0W: subConv0WOff, subDw1W: subDw1WOff, subDw2W: subDw2WOff, encDwW: encDwWOffs)
+            subConv0W: subConv0WOff, subDw1W: subDw1WOff, subDw2W: subDw2WOff, encDwW: encDwWOffs,
+            preexpandEncoderWeights: preexpandEncoderWeights)
         try quantizeDecoder(int4: int4, rows: rows)
     }
 
@@ -345,7 +358,7 @@ public final class CohereMetalEngine {
                 let kName = lanes == 32 ? "gemv_q4_r\(r)" : "gemv_q4_l\(lanes)_r\(r)"
                 let pipeline = try gpu.pipeline(
                     kName, ints: [0: epi.rawValue, 7: Int32(K / 32)],
-                    bools: [2: true, 4: norm, 5: choice.tgCache, 6: role == .head])
+                    bools: [2: true, 4: norm, 5: choice.tgCache, 6: false])
                 let headMulti = role == .head
                 let multiRow = try gpu.pipeline(
                     headMulti ? "gemv_q4_r2_rows" : "gemv_q4_r1_rows", ints: [0: epi.rawValue, 7: Int32(K / 32)],
@@ -359,7 +372,7 @@ public final class CohereMetalEngine {
             } else {
                 let r = rowChoice[role] ?? Self.q8Rows(for: role, profile: gpu.profile, decoderLayers: dc.layers)
                 let pipeline = try gpu.pipeline(
-                    "gemv_q8_r\(r)", ints: [0: epi.rawValue], bools: [2: true, 4: norm, 6: role == .head])
+                    "gemv_q8_r\(r)", ints: [0: epi.rawValue], bools: [2: true, 4: norm, 6: false])
                 let headMulti = role == .head
                 let multiRow = try gpu.pipeline(
                     headMulti ? "gemv_q8_r2_rows" : "gemv_q8_r1_rows", ints: [0: epi.rawValue],
@@ -450,33 +463,101 @@ public final class CohereMetalEngine {
     }
 
     /// Resolve all weight offsets and pipelines once, before any live audio arrives.
-    private func resolveEncoder(subConv0W: Int, subDw1W: Int, subDw2W: Int, encDwW: [Int]) throws -> EncoderRefs {
+    private func resolveEncoder(
+        subConv0W: Int, subDw1W: Int, subDw2W: Int, encDwW: [Int], preexpandEncoderWeights: Bool?
+    ) throws -> EncoderRefs {
         let c = cfg.encoder
         let D = c.dim
         let F = c.ffn
         let dc = cfg.decoder
         let DD = dc.dim
-        // Only encoder layers can use q4b16. They start after the last read of sub1p, and the serial
-        // compute pass completes each matrix product before the next one overwrites this workspace.
-        let largest =
-            model.entries.values.lazy.filter { $0.dtype == "q4b16" }
-            .map { $0.shape[0] * $0.shape[1] }.max() ?? 0
-        let workspace = largest <= sub1p.length ? sub1p : try gpu.buffer(bytes: largest, options: .storageModePrivate)
+        // Only encoder layers can use q4b16. On high-RAM Macs we can expand them once at load into a private
+        // int8 buffer (bit-exact with per-encode expansion) and skip 384 expand dispatches per encode.
+        let compactEntries = model.entries
+            .filter { $0.value.dtype == "q4b16" }
+            .sorted { $0.key < $1.key }
+        let largest = compactEntries.lazy.map { $0.value.shape[0] * $0.value.shape[1] }.max() ?? 0
         let expand = largest > 0 ? try gpu.pipeline("expand_encoder_q4b16") : nil
+
+        var preexpandedOffsets: [String: Int] = [:]
+        var preexpandedBuffer: MTLBuffer?
+        let shouldPreexpand =
+            !compactEntries.isEmpty
+            && (preexpandEncoderWeights
+                ?? (gpu.device.recommendedMaxWorkingSetSize >= Self.preexpandEncoderMinWorkingSetBytes))
+        if shouldPreexpand, let expand {
+            var totalBytes = 0
+            var layout: [(name: String, entry: Model.Entry, scalesOffset: Int, dstOffset: Int, blocks: Int)] = []
+            layout.reserveCapacity(compactEntries.count)
+            for (name, entry) in compactEntries {
+                guard let scales = model.entries[name + ".blocks"] else {
+                    throw EngineError.badModel("missing block scales for " + name)
+                }
+                let byteCount = entry.shape[0] * entry.shape[1]
+                layout.append((name, entry, scales.offset, totalBytes, byteCount / 16))
+                preexpandedOffsets[name] = totalBytes
+                totalBytes = (totalBytes + byteCount + 255) & ~255
+            }
+            if totalBytes > 0, totalBytes <= gpu.device.maxBufferLength {
+                do {
+                    let buffer = try gpu.buffer(bytes: totalBytes, options: .storageModePrivate)
+                    guard let cb = gpu.queue.makeCommandBuffer(),
+                        let e = cb.makeComputeCommandEncoder(dispatchType: .concurrent)
+                    else {
+                        throw EngineError.noGPU
+                    }
+                    e.setComputePipelineState(expand)
+                    for item in layout {
+                        e.setBuffer(model.buffer, offset: item.entry.offset, index: 0)
+                        e.setBuffer(model.buffer, offset: item.scalesOffset, index: 1)
+                        e.setBuffer(buffer, offset: item.dstOffset, index: 2)
+                        e.dispatchThreads(
+                            MTLSize(width: item.blocks, height: 1, depth: 1),
+                            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                    }
+                    e.endEncoding()
+                    cb.commit()
+                    cb.waitUntilCompleted()
+                    if let error = cb.error { throw error }
+                    preexpandedBuffer = buffer
+                    expandedEncoderWeights = buffer
+                    hasPreexpandedEncoderWeights = true
+                } catch {
+                    preexpandedOffsets.removeAll()
+                    preexpandedBuffer = nil
+                    expandedEncoderWeights = nil
+                    hasPreexpandedEncoderWeights = false
+                }
+            } else {
+                preexpandedOffsets.removeAll()
+            }
+        }
+        let workspace: MTLBuffer =
+            preexpandedBuffer != nil || largest <= sub1p.length
+            ? sub1p : try gpu.buffer(bytes: largest, options: .storageModePrivate)
         func gmat(_ wt: String, copy: MTLBuffer? = nil, _ bias: String?, N: Int, K: Int, epi: Epi) throws -> GemmMat {
             let paired = epi == .swiglu || epi == .glu
             let hasBias = bias != nil
             var input: PackedInput?
-            if let entry = model.entries[wt], entry.dtype == "q4b16" {
-                guard let expand, let scales = model.entries[wt + ".blocks"] else {
-                    throw EngineError.badModel("missing block scales for " + wt)
+            var resolvedBuf = copy ?? model.buffer
+            var resolvedOffset = copy == nil ? model.offset(wt) : 0
+            let isCompact = model.entries[wt]?.dtype == "q4b16"
+            if isCompact {
+                if let preexpandedBuffer, let offset = preexpandedOffsets[wt] {
+                    resolvedBuf = preexpandedBuffer
+                    resolvedOffset = offset
+                } else {
+                    guard let entry = model.entries[wt], let expand, let scales = model.entries[wt + ".blocks"] else {
+                        throw EngineError.badModel("missing block scales for " + wt)
+                    }
+                    input = PackedInput(
+                        pipeline: expand, weights: entry.offset, scales: scales.offset,
+                        blocks: entry.shape[0] * entry.shape[1] / 16)
+                    resolvedBuf = workspace
+                    resolvedOffset = 0
                 }
-                input = PackedInput(
-                    pipeline: expand, weights: entry.offset, scales: scales.offset,
-                    blocks: entry.shape[0] * entry.shape[1] / 16)
             }
-            let copy = input == nil ? copy : workspace
-            let isQ8 = model.entries[wt]?.dtype == "i8" || input != nil
+            let isQ8 = model.entries[wt]?.dtype == "i8" || isCompact
             let scaleOff = isQ8 ? model.offset(wt + ".s") : -1
             let prefix = isQ8 ? "gemm_q8" : "gemm"
             func makeOp(_ M: Int) throws -> GemmOp {
@@ -494,7 +575,7 @@ public final class CohereMetalEngine {
             }
             return GemmMat(
                 packedInput: input,
-                wBuf: copy ?? model.buffer, w: copy == nil ? model.offset(wt) : 0,
+                wBuf: resolvedBuf, w: resolvedOffset,
                 b: bias.map { model.offset($0) } ?? 0, s: scaleOff,
                 opXS: try makeOp(38), opS: try makeOp(75), opM: try makeOp(138), opML: try makeOp(213),
                 opL: try makeOp(400), opXL: try makeOp(4600))
@@ -570,6 +651,14 @@ public final class CohereMetalEngine {
             throw EngineError.badModel("a window of \(T) feature frames does not fit (2...\(maxFrames))")
         }
         if timed && heads == nil { throw EngineError.badModel("this export has no word timestamp heads") }
+        if let previous = lastEncodeCommandBuffer, previous.status != .completed {
+            previous.waitUntilCompleted()
+        }
+        if !melStatsIsIdentity {
+            let identity = melStats.contents().bindMemory(to: SIMD2<Float>.self, capacity: 128)
+            for bin in 0..<128 { identity[bin] = SIMD2<Float>(0, 1) }
+            melStatsIsIdentity = true
+        }
         memcpy(melBuf.contents(), base, T * 128 * 4)
         guard let cb = gpu.queue.makeCommandBuffer() else { throw EngineError.noGPU }
         let pass = try Pass(cb)
@@ -579,7 +668,36 @@ public final class CohereMetalEngine {
         encodeCrossKV(pass, from: enc, T3: T3)
         pass.end()
         cb.commit()
+        lastEncodeCommandBuffer = cb
         return (T3, cb)
+    }
+
+    /// One window of raw 16 kHz PCM samples through GPU log-mel, encoder, optional timing captures, and
+    /// cross-attention keys and values in a single command buffer.
+    public func encode(
+        samples: UnsafeBufferPointer<Float>, timed: Bool
+    ) throws -> (T: Int, T3: Int, commandBuffer: MTLCommandBuffer) {
+        let T = samples.count / cfg.mel.hop
+        let (_, T1, T2, T3) = framesAfterSubsampling(T)
+        guard T >= 2, T <= maxFrames, samples.count * 4 <= audioBuf.length, let base = samples.baseAddress else {
+            throw EngineError.badModel("a window of \(samples.count) samples (\(T) frames) does not fit (2...\(maxFrames))")
+        }
+        if timed && heads == nil { throw EngineError.badModel("this export has no word timestamp heads") }
+        if let previous = lastEncodeCommandBuffer, previous.status != .completed {
+            previous.waitUntilCompleted()
+        }
+        memcpy(audioBuf.contents(), base, samples.count * 4)
+        melStatsIsIdentity = false
+        guard let cb = gpu.queue.makeCommandBuffer() else { throw EngineError.noGPU }
+        let pass = try Pass(cb)
+        encodeMel(pass, samples: samples.count, T: T, audio: audioBuf, mel: melBuf, stats: melStats)
+        encodeEncoder(pass, T: T, T1: T1, T2: T2, T3: T3, heads: timed ? heads : nil)
+        pendingTiming = timed ? (T, T3) : nil
+        encodeCrossKV(pass, from: enc, T3: T3)
+        pass.end()
+        cb.commit()
+        lastEncodeCommandBuffer = cb
+        return (T, T3, cb)
     }
 
     /// Greedy decoding over the window `encode` committed last (`T3` encoder frames) after `prompt`: positions
@@ -622,18 +740,13 @@ public final class CohereMetalEngine {
         st[4] = Int32(cfg.eos)
         st[5] = Int32(firstBanned ?? -1)
 
-        guard let cb = gpu.queue.makeCommandBuffer() else { throw EngineError.noGPU }
-        let pass = try Pass(cb)
-        encodeEmbedding(pass, rows: prompt.count)
-        pass.end()
-        cb.commit()
-
         // Decoder steps (the first feeds the whole prompt, each later one a token), pipelined in 8-step chunks so the
         // GPU stays fed with zero bubbles while reducing CB overhead and checking unified-memory `st[1]` between chunks.
+        // Fuse `encodeEmbedding` into the first step command buffer so there is no standalone embedding CB.
         let maxSteps = limit - prompt.count
         initIndirectArgs(idle: false)
         var encodedSteps = 0
-        var inflight: [MTLCommandBuffer] = [cb]
+        var inflight: [MTLCommandBuffer] = []
         // Nothing may still write the decoder's buffers when this returns, also when it throws.
         defer { for c in inflight { c.waitUntilCompleted() } }
         while encodedSteps < maxSteps && st[1] == 0 {
@@ -646,6 +759,9 @@ public final class CohereMetalEngine {
             let n = min(8, maxSteps - encodedSteps)
             guard let cbStep = gpu.queue.makeCommandBuffer() else { throw EngineError.noGPU }
             let stepPass = try Pass(cbStep)
+            if encodedSteps == 0 {
+                encodeEmbedding(stepPass, rows: prompt.count)
+            }
             encodeSteps(stepPass, count: n, S: T3, firstRows: encodedSteps == 0 ? prompt.count : 1)
             stepPass.end()
             cbStep.commit()
@@ -695,7 +811,7 @@ public final class CohereMetalEngine {
             let maxFeedable = (limit - 1) - cached
             let blockBudget = min(CohereMetalEngine.maxRows, maxFeedable)
             let takeDraft = min(guesses.count, max(0, blockBudget - decidedCount))
-            if takeDraft == 0 && decidedCount < 2 {
+            if takeDraft == 0 {
                 break
             }
             let rows = decidedCount + takeDraft
@@ -808,15 +924,10 @@ public final class CohereMetalEngine {
         st[4] = Int32(cfg.eos)
         st[5] = Int32(firstBanned ?? -1)
 
-        guard let cb = gpu.queue.makeCommandBuffer() else { throw EngineError.noGPU }
-        let pass = try Pass(cb)
-        encodeEmbedding(pass, rows: tailRows)
-        pass.end()
-        cb.commit()
-
+        // Fuse `encodeEmbedding` into the first tail `cbStep` to avoid a standalone embedding command buffer.
         initIndirectArgs(idle: false)
         var encodedSteps = 0
-        var inflight: [MTLCommandBuffer] = [cb]
+        var inflight: [MTLCommandBuffer] = []
         defer { for c in inflight { c.waitUntilCompleted() } }
         while encodedSteps < remainingNew && st[1] == 0 {
             while inflight.count >= 2 {
@@ -828,6 +939,9 @@ public final class CohereMetalEngine {
             let n = min(8, remainingNew - encodedSteps)
             guard let cbStep = gpu.queue.makeCommandBuffer() else { throw EngineError.noGPU }
             let stepPass = try Pass(cbStep)
+            if encodedSteps == 0 {
+                encodeEmbedding(stepPass, rows: tailRows)
+            }
             encodeSteps(stepPass, count: n, S: T3, firstRows: encodedSteps == 0 ? tailRows : 1)
             stepPass.end()
             cbStep.commit()
@@ -862,7 +976,8 @@ public final class CohereMetalEngine {
         var maxT3Bytes = Int32(maxT3)
         var M = Int32(rows)
         let headRows = rows - firstPredictRow
-        var numHeadMultiPairs = Int32((dc.vocab + dec.head.multiPerGroup - 1) / dec.head.multiPerGroup)
+        let headPerGroup = headRows > 1 ? dec.head.multiPerGroup : dec.head.perGroup
+        var numHeadMultiPairs = Int32((dc.vocab + headPerGroup - 1) / headPerGroup)
         let selfAttnSize = MTLSize(width: dec.selfAttnThreads, height: 1, depth: 1)
         let crossAttnSize = MTLSize(width: dec.crossAttnThreads, height: 1, depth: 1)
         let heads = MTLSize(width: dc.heads, height: rows, depth: 1)
@@ -1714,12 +1829,17 @@ public struct CohereMetalModelSummary: Equatable, Sendable {
     public let prompts: [String: [String: [Int]]]
     /// The word timestamp heads, when the export has them.
     public let timestampLayer, boundaryLayer, ctcClasses, blank: Int?
+    /// GPU mel front-end parameters from `index.json`.
+    public let melPreemphasis, melLogGuard, melNormEps: Double
 
     public init(
         encoderLayers: Int, encoderDim: Int, decoderLayers: Int, decoderDim: Int, decoderHeads: Int,
         decoderKVHeads: Int,
         decoderHeadDim: Int, vocabSize: Int, eos: Int, prompts: [String: [String: [Int]]], timestampLayer: Int?,
-        boundaryLayer: Int?, ctcClasses: Int?, blank: Int?
+        boundaryLayer: Int?, ctcClasses: Int?, blank: Int?,
+        melPreemphasis: Double = 0.97,
+        melLogGuard: Double = 5.960464477539063e-08,
+        melNormEps: Double = 1e-05
     ) {
         self.encoderLayers = encoderLayers
         self.encoderDim = encoderDim
@@ -1735,6 +1855,9 @@ public struct CohereMetalModelSummary: Equatable, Sendable {
         self.boundaryLayer = boundaryLayer
         self.ctcClasses = ctcClasses
         self.blank = blank
+        self.melPreemphasis = melPreemphasis
+        self.melLogGuard = melLogGuard
+        self.melNormEps = melNormEps
     }
 }
 
@@ -1745,7 +1868,8 @@ extension CohereMetalEngine {
             decoderDim: cfg.decoder.dim, decoderHeads: cfg.decoder.heads, decoderKVHeads: cfg.decoder.kv_heads,
             decoderHeadDim: cfg.decoder.head_dim, vocabSize: cfg.decoder.vocab, eos: cfg.eos, prompts: cfg.prompts,
             timestampLayer: heads?.config.ctc_layer, boundaryLayer: heads?.config.boundary_layer,
-            ctcClasses: heads?.config.classes, blank: heads?.config.blank)
+            ctcClasses: heads?.config.classes, blank: heads?.config.blank,
+            melPreemphasis: cfg.mel.preemphasis, melLogGuard: cfg.mel.log_guard, melNormEps: cfg.mel.norm_eps)
     }
 }
 

@@ -54,9 +54,10 @@ struct CohereV2Stream {
 
 /// Live transcription with the same window plan and merge as `transcribe(audioSamples:)`: a window is decoded once,
 /// as soon as the audio so far fixes its edges (`LongAudioWindowPlanner.closedWindow`), and the open window at the
-/// end is decoded for each partial. Core ML can draft partials but always decodes final windows without a draft.
-/// Metal keeps the latest greedy result and two timing inputs. Only an exact match may skip a second decode.
-/// The final pass still aligns the words, merges windows and retries gaps as in `transcribe(audioSamples:)`.
+/// end is decoded for each partial. Both Core ML and Metal can draft partials, closed windows, and final windows from
+/// the latest preview tokens to accelerate greedy decoding without changing output. Metal also keeps the latest greedy
+/// result and two timing inputs for zero-redecode reuse when the final audio matches (or has only a strictly quiet tail
+/// when untimed). The timed final pass aligns words, merges windows and retries gaps as in `transcribe(audioSamples:)`.
 @available(macOS 15, iOS 18, *)
 extension CohereV2AsrManager {
     public func startStream(
@@ -114,20 +115,28 @@ extension CohereV2AsrManager {
     }
 
     /// Ends the live transcription and returns the final transcript of all the audio.
-    /// - Parameter timed: when `false` and the recording fits in one window (no closed windows to merge),
-    ///   skips the CTC and word-boundary timing heads (`words` stay empty) for lower dictation key-up latency.
-    public func finishStream(timed: Bool = true) throws -> CohereV2Transcription {
+    /// - Parameters:
+    ///   - tail: Optional final samples captured since the last `appendStream` call, appended without
+    ///     triggering an intermediate preview pass.
+    ///   - timed: when `false` and the recording fits in one window (no closed windows to merge),
+    ///     skips the CTC and word-boundary timing heads (`words` stay empty) and reuses the latest
+    ///     preview in ~0 ms when both the appended tail and the last ~100 ms of the preview are quiet.
+    public func finishStream(appending tail: [Float] = [], timed: Bool = true) throws -> CohereV2Transcription {
         guard var stream = self.stream else {
             throw CohereV2Error.predictionFailed("no live transcription; call startStream first")
         }
         self.stream = nil
+        if !tail.isEmpty {
+            _ = stream.append(tail)
+        }
         let runner = try self.loadedRunner()
         try self.commitClosedWindows(&stream, runner: runner)
         let needTiming = timed || !stream.committed.isEmpty
         if !needTiming {
             if let preview = stream.preview,
                preview.window.startSample == stream.openStart,
-               preview.window.endSample == stream.samples.count
+               Self.canReuseUntimedPreview(
+                   preview: preview.window, samples: stream.samples, sampleRate: runner.manifest.sampleRate)
             {
                 return CohereV2Transcription(
                     text: preview.window.text, words: [], windows: [preview.window], retries: [])
@@ -156,6 +165,88 @@ extension CohereV2AsrManager {
         return try self.joined(
             windows: windows, samples: stream.samples, language: stream.language, mode: stream.mode,
             options: stream.options, runner: runner)
+    }
+
+    /// Calibrated quiet-tail guard for reusing an untimed preview at key-up:
+    /// - Exact sample match always reuses.
+    /// - Non-empty tail reuses only when:
+    ///   1. The preview already contains non-empty text (never reuse an empty no-speech preview across new audio).
+    ///   2. The appended tail is at most 2.0 s long.
+    ///   3. BOTH the entire appended tail AND the last ~100 ms inside the preview are strictly quiet, using both
+    ///      absolute floors and relative thresholds against the preview's own active speech level so low-gain mics
+    ///      and soft final consonants (/s/, /f/, /t/, /k/) are not clipped.
+    static func canReuseUntimedPreview(
+        preview: CohereV2WindowTranscript, samples: [Float], sampleRate: Int
+    ) -> Bool {
+        guard preview.endSample <= samples.count, preview.startSample >= 0, preview.endSample >= preview.startSample
+        else { return false }
+        if preview.endSample == samples.count {
+            return true
+        }
+        guard !preview.text.isEmpty, sampleRate > 0 else { return false }
+        let maxTailSamples = sampleRate * 2 // 2.0 s cap on reusable silent tail
+        guard samples.count - preview.endSample <= maxTailSamples else { return false }
+        let guardSamples = max(sampleRate / 10, 1) // 100 ms pre-boundary quiet guard
+        guard preview.endSample - preview.startSample >= guardSamples else { return false }
+        guard let previewStats = Self.signalStats(
+            samples[preview.startSample..<preview.endSample], sampleRate: sampleRate),
+            previewStats.peak > 0, previewStats.maxFrameRMS > 0
+        else { return false }
+        let peakLimit = min(Float(0.008), previewStats.peak * 0.15)
+        let rmsLimit = min(Float(0.0018), previewStats.maxFrameRMS * 0.05)
+        let frameRMSLimit = min(Float(0.0035), previewStats.maxFrameRMS * 0.10)
+        let preBoundary = samples[(preview.endSample - guardSamples)..<preview.endSample]
+        let tail = samples[preview.endSample..<samples.count]
+        return Self.isStrictlyQuiet(
+            preBoundary, sampleRate: sampleRate, peakLimit: peakLimit, rmsLimit: rmsLimit, frameRMSLimit: frameRMSLimit)
+            && Self.isStrictlyQuiet(
+                tail, sampleRate: sampleRate, peakLimit: peakLimit, rmsLimit: rmsLimit, frameRMSLimit: frameRMSLimit)
+    }
+
+    private struct SignalStats {
+        let peak: Float
+        let rms: Float
+        let maxFrameRMS: Float
+    }
+
+    private static func signalStats(_ samples: ArraySlice<Float>, sampleRate: Int) -> SignalStats? {
+        guard !samples.isEmpty, sampleRate > 0 else { return nil }
+        let frameSize = max(sampleRate / 50, 1) // 20 ms
+        var peak: Float = 0
+        var totalSquareSum = 0.0
+        var frameSquareSum = 0.0
+        var frameCount = 0
+        var maxFrameRMS: Float = 0
+        for sample in samples {
+            guard sample.isFinite else { return nil }
+            let magnitude = abs(sample)
+            if magnitude > peak { peak = magnitude }
+            let square = Double(sample) * Double(sample)
+            totalSquareSum += square
+            frameSquareSum += square
+            frameCount += 1
+            if frameCount == frameSize {
+                let frameRMS = Float(sqrt(frameSquareSum / Double(frameCount)))
+                if frameRMS > maxFrameRMS { maxFrameRMS = frameRMS }
+                frameSquareSum = 0
+                frameCount = 0
+            }
+        }
+        if frameCount > 0 {
+            let frameRMS = Float(sqrt(frameSquareSum / Double(frameCount)))
+            if frameRMS > maxFrameRMS { maxFrameRMS = frameRMS }
+        }
+        let rms = Float(sqrt(totalSquareSum / Double(samples.count)))
+        return SignalStats(peak: peak, rms: rms, maxFrameRMS: maxFrameRMS)
+    }
+
+    /// Conservative silence detector calibrated below quiet unvoiced consonants (/s/, /t/, /k/).
+    static func isStrictlyQuiet(
+        _ samples: ArraySlice<Float>, sampleRate: Int,
+        peakLimit: Float = 0.008, rmsLimit: Float = 0.0018, frameRMSLimit: Float = 0.0035
+    ) -> Bool {
+        guard let stats = Self.signalStats(samples, sampleRate: sampleRate) else { return false }
+        return stats.peak < peakLimit && stats.rms < rmsLimit && stats.maxFrameRMS < frameRMSLimit
     }
 
     public func cancelStream() {

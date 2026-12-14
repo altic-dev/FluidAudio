@@ -19,6 +19,23 @@ final class CohereV2CoreMLNetwork: CohereV2Network {
     /// made from the first call's outputs and reused after it. Without them Core ML allocates new output buffers on every
     /// call; on some macOS versions those IOSurfaces were never freed and piled up until the system ran out.
     private var outputBackings: [BackingKey: MLPredictionOptions] = [:]
+    /// Reusable encoder input arrays keyed by `window.melFrames` (avoids per-window 1.8 MB MLMultiArray allocations).
+    private var encodeBuffers: [Int: EncodeBuffers] = [:]
+    /// Reusable subsampler chunk input arrays keyed by `chunkMel`.
+    private var subsamplerBuffers: SubsamplerBuffers?
+
+    private struct EncodeBuffers {
+        let featureArray: MLMultiArray
+        let maskArray: MLMultiArray
+        let frameMask: MLMultiArray
+    }
+
+    private struct SubsamplerBuffers {
+        let chunkMel: Int
+        let chunkFeatures: MLMultiArray
+        let chunkMask: MLMultiArray
+        let inputs: MLDictionaryFeatureProvider
+    }
 
     private struct BackingKey: Hashable {
         let model: ObjectIdentifier
@@ -164,16 +181,14 @@ final class CohereV2CoreMLNetwork: CohereV2Network {
             }
             let validEncoderFrames =
                 (features.validFrames + manifest.subsamplingFactor - 1) / manifest.subsamplingFactor
-            let featureArray = try MLMultiArray(
-                shape: [1, NSNumber(value: window.melFrames), NSNumber(value: manifest.mel.mels)], dataType: .float32)
-            let maskArray = try MLMultiArray(shape: [1, NSNumber(value: window.melFrames)], dataType: .float32)
-            Self.fill(featureArray, with: features.values)
-            Self.fill(maskArray, with: [Float](repeating: 1, count: features.validFrames))
+            let buffers = try self.reusableEncodeBuffers(for: window)
+            Self.fill(buffers.featureArray, with: features.values)
+            Self.fillMask(buffers.maskArray, validCount: features.validFrames)
             timings.features += lap()
 
             let encoderOut = try self.encode(
-                features: featureArray, mask: maskArray, window: window, validFeatureFrames: features.validFrames,
-                validEncoderFrames: validEncoderFrames)
+                features: buffers.featureArray, mask: buffers.maskArray, frameMask: buffers.frameMask,
+                window: window, validFeatureFrames: features.validFrames, validEncoderFrames: validEncoderFrames)
             timings.encoder = lap()
             let crossOut = try self.predict(
                 self.models.crossKV, frames: window.melFrames,
@@ -186,19 +201,34 @@ final class CohereV2CoreMLNetwork: CohereV2Network {
             let timing =
                 timed
                 ? TimingInputs(
-                    features: features, featureArray: featureArray, maskArray: maskArray, encoderOut: encoderOut)
+                    features: features, featureArray: buffers.featureArray, maskArray: buffers.maskArray,
+                    encoderOut: encoderOut)
                 : nil
             return Encoded(
                 crossKeys: crossKeys, crossValues: crossValues, validEncoderFrames: validEncoderFrames, timing: timing)
         }
     }
 
+    private func reusableEncodeBuffers(for window: CohereV2Manifest.Window) throws -> EncodeBuffers {
+        if let existing = self.encodeBuffers[window.melFrames] {
+            return existing
+        }
+        let created = EncodeBuffers(
+            featureArray: try MLMultiArray(
+                shape: [1, NSNumber(value: window.melFrames), NSNumber(value: self.manifest.mel.mels)],
+                dataType: .float32),
+            maskArray: try MLMultiArray(shape: [1, NSNumber(value: window.melFrames)], dataType: .float32),
+            frameMask: try MLMultiArray(shape: [1, NSNumber(value: window.encoderFrames)], dataType: .float32))
+        self.encodeBuffers[window.melFrames] = created
+        return created
+    }
+
     /// The encoder, or its pieces one after another: the first takes the features, each later one the previous
     /// piece's `hidden_out` and the encoder frame mask. Returns every output (the tapped blocks come from whichever
     /// piece holds them).
     private func encode(
-        features: MLMultiArray, mask: MLMultiArray, window: CohereV2Manifest.Window, validFeatureFrames: Int,
-        validEncoderFrames: Int
+        features: MLMultiArray, mask: MLMultiArray, frameMask: MLMultiArray, window: CohereV2Manifest.Window,
+        validFeatureFrames: Int, validEncoderFrames: Int
     ) throws -> MLFeatureProvider {
         var pieces = self.models.encoderPieces[...]
         var outputs: [String: MLFeatureValue] = [:]
@@ -224,8 +254,7 @@ final class CohereV2CoreMLNetwork: CohereV2Network {
                 ]))
             guard !pieces.isEmpty else { return last }
         }
-        let frameMask = try MLMultiArray(shape: [1, NSNumber(value: window.encoderFrames)], dataType: .float32)
-        Self.fill(frameMask, with: [Float](repeating: 1, count: validEncoderFrames))
+        Self.fillMask(frameMask, validCount: validEncoderFrames)
         for piece in pieces {
             for name in last.featureNames where name != "hidden_out" {
                 outputs[name] = last.featureValue(for: name)
@@ -254,13 +283,24 @@ final class CohereV2CoreMLNetwork: CohereV2Network {
         let mels = self.manifest.mel.mels
         let melFrames = features.shape[1].intValue
         let chunkMel = 8 * (chunk.frames + 2 * chunk.context)
-        let chunkFeatures = try MLMultiArray(
-            shape: [1, NSNumber(value: chunkMel), NSNumber(value: mels)], dataType: .float32)
-        let chunkMask = try MLMultiArray(shape: [1, NSNumber(value: chunkMel)], dataType: .float32)
-        let inputs = try MLDictionaryFeatureProvider(dictionary: [
-            "features": MLFeatureValue(multiArray: chunkFeatures),
-            "feature_mask": MLFeatureValue(multiArray: chunkMask),
-        ])
+        let subBuffers: SubsamplerBuffers
+        if let existing = self.subsamplerBuffers, existing.chunkMel == chunkMel {
+            subBuffers = existing
+        } else {
+            let chunkFeatures = try MLMultiArray(
+                shape: [1, NSNumber(value: chunkMel), NSNumber(value: mels)], dataType: .float32)
+            let chunkMask = try MLMultiArray(shape: [1, NSNumber(value: chunkMel)], dataType: .float32)
+            let inputs = try MLDictionaryFeatureProvider(dictionary: [
+                "features": MLFeatureValue(multiArray: chunkFeatures),
+                "feature_mask": MLFeatureValue(multiArray: chunkMask),
+            ])
+            subBuffers = SubsamplerBuffers(
+                chunkMel: chunkMel, chunkFeatures: chunkFeatures, chunkMask: chunkMask, inputs: inputs)
+            self.subsamplerBuffers = subBuffers
+        }
+        let chunkFeatures = subBuffers.chunkFeatures
+        let chunkMask = subBuffers.chunkMask
+        let inputs = subBuffers.inputs
         var hidden: MLMultiArray?
         for first in stride(from: 0, to: frames, by: chunk.frames) {
             let start = 8 * (first - chunk.context)
@@ -387,7 +427,7 @@ final class CohereV2CoreMLNetwork: CohereV2Network {
         let buffers = self.stepBuffers
         Self.zero(buffers.keys)
         Self.zero(buffers.values)
-        Self.fill(buffers.crossMask, with: [Float](repeating: 1, count: validEncoderFrames))
+        Self.fillMask(buffers.crossMask, validCount: validEncoderFrames)
         let inputs = try MLDictionaryFeatureProvider(dictionary: [
             "token": MLFeatureValue(multiArray: buffers.token),
             "position": MLFeatureValue(multiArray: buffers.position),
@@ -408,8 +448,11 @@ final class CohereV2CoreMLNetwork: CohereV2Network {
                 try Self.writeRow(buffers.newValues, into: buffers.values, position: at)
                 guard at >= prompt.count - 1 else { return nil }
                 let banned = output.banned(predictingAt: at).map { (row: 0, token: $0) }
+                let scoreStep = options.scored && (!options.scoreFirstTokenOnly || at == prompt.count - 1)
+                let onlyIfToken = options.scoreFirstTokenOnly ? prompt.first : nil
                 return try Self.pickRows(
-                    buffers.logits, rows: 1, count: dec.vocabSize, banned: banned, scored: options.scored)[0]
+                    buffers.logits, rows: 1, count: dec.vocabSize, banned: banned, scored: scoreStep,
+                    scoreOnlyIfToken: onlyIfToken)[0]
             }
             output.steps += 1
             guard let next else { continue }
@@ -437,7 +480,7 @@ final class CohereV2CoreMLNetwork: CohereV2Network {
         let eos = manifest.tokens.eos
         Self.zero(step.keys)
         Self.zero(step.values)
-        Self.fill(step.crossMask, with: [Float](repeating: 1, count: validEncoderFrames))
+        Self.fillMask(step.crossMask, validCount: validEncoderFrames)
         let shared: [String: MLFeatureValue] = [
             "self_keys": MLFeatureValue(multiArray: step.keys),
             "self_values": MLFeatureValue(multiArray: step.values), "cross_keys": crossKeys,
@@ -475,8 +518,11 @@ final class CohereV2CoreMLNetwork: CohereV2Network {
                     try Self.writeRow(step.newValues, into: step.values, position: cached)
                     guard cached >= output.sequence.count - 1 else { return nil }
                     let banned = output.banned(predictingAt: cached).map { (row: 0, token: $0) }
+                    let scoreStep = options.scored && (!options.scoreFirstTokenOnly || cached == prompt.count - 1)
+                    let onlyIfToken = options.scoreFirstTokenOnly ? prompt.first : nil
                     return try Self.pickRows(
-                        step.logits, rows: 1, count: vocab, banned: banned, scored: options.scored)[0]
+                        step.logits, rows: 1, count: vocab, banned: banned, scored: scoreStep,
+                        scoreOnlyIfToken: onlyIfToken)[0]
                 }
                 output.steps += 1
                 cached += 1
@@ -509,9 +555,32 @@ final class CohereV2CoreMLNetwork: CohereV2Network {
                     let banned = output.banned(predictingAt: prompt.count - 1).map {
                         (row: prompt.count - 1 - cached, token: $0)
                     }
+                    let firstPromptRow = prompt.count - 1 - cached
+                    let scoreVerify: Bool
+                    let scoreFrom: Int
+                    let scoreTo: Int?
+                    let onlyIfToken: Int?
+                    if options.scored, options.scoreFirstTokenOnly {
+                        if firstPromptRow >= firstNew && firstPromptRow < candidate.count {
+                            scoreVerify = true
+                            scoreFrom = firstPromptRow
+                            scoreTo = firstPromptRow + 1
+                            onlyIfToken = prompt.first
+                        } else {
+                            scoreVerify = false
+                            scoreFrom = firstNew
+                            scoreTo = nil
+                            onlyIfToken = nil
+                        }
+                    } else {
+                        scoreVerify = options.scored
+                        scoreFrom = firstNew
+                        scoreTo = nil
+                        onlyIfToken = nil
+                    }
                     return try Self.pickRows(
                         verify.logits, rows: candidate.count, count: vocab, banned: banned,
-                        scored: options.scored, scoredFrom: firstNew)
+                        scored: scoreVerify, scoredFrom: scoreFrom, scoredTo: scoreTo, scoreOnlyIfToken: onlyIfToken)
                 }
                 output.steps += 1
                 for (offset, predicted) in predictions.enumerated() {
@@ -565,12 +634,33 @@ final class CohereV2CoreMLNetwork: CohereV2Network {
         }
     }
 
-    /// Writes `values` at the start of a zeroed float32 array (row-major, contiguous).
+    /// Writes `values` at the start of a float32 array and zeroes only the trailing padding (row-major, contiguous).
     static func fill(_ array: MLMultiArray, with values: [Float]) {
         array.withUnsafeMutableBytes { pointer, _ in
-            memset(pointer.baseAddress!, 0, pointer.count)
-            values.withUnsafeBytes { source in
-                pointer.baseAddress!.copyMemory(from: source.baseAddress!, byteCount: source.count)
+            let copied = values.withUnsafeBytes { source -> Int in
+                guard source.count > 0, let srcBase = source.baseAddress else { return 0 }
+                let count = min(source.count, pointer.count)
+                pointer.baseAddress!.copyMemory(from: srcBase, byteCount: count)
+                return count
+            }
+            if copied < pointer.count {
+                memset(pointer.baseAddress! + copied, 0, pointer.count - copied)
+            }
+        }
+    }
+
+    /// Writes `1.0` for the first `validCount` elements and `0.0` for the rest, without allocating a temporary array.
+    static func fillMask(_ array: MLMultiArray, validCount: Int) {
+        array.withUnsafeMutableBufferPointer(ofType: Float.self) { buffer, _ in
+            let total = buffer.count
+            let ones = max(0, min(validCount, total))
+            guard let base = buffer.baseAddress else { return }
+            if ones > 0 {
+                var one: Float = 1.0
+                vDSP_vfill(&one, base, 1, vDSP_Length(ones))
+            }
+            if ones < total {
+                memset(base + ones, 0, (total - ones) * MemoryLayout<Float>.stride)
             }
         }
     }
@@ -628,11 +718,12 @@ final class CohereV2CoreMLNetwork: CohereV2Network {
     }
 
     /// The argmax of each of the first `rows` float32 logits rows (the first `count` entries). `banned.token` is never
-    /// chosen in row `banned.row`, and leaves that row's distribution. With `scored`, rows from `scoredFrom` on also
-    /// get the chosen token's log-probability (0 elsewhere).
+    /// chosen in row `banned.row`, and leaves that row's distribution. With `scored`, rows in `scoredFrom..<(scoredTo ?? rows)`
+    /// also get the chosen token's log-probability (0 elsewhere). When `scoreOnlyIfToken` is set, softmax is skipped
+    /// unless the row's argmax matches that token.
     static func pickRows(
         _ array: MLMultiArray, rows: Int, count: Int, banned: (row: Int, token: Int)? = nil, scored: Bool = false,
-        scoredFrom: Int = 0
+        scoredFrom: Int = 0, scoredTo: Int? = nil, scoreOnlyIfToken: Int? = nil
     ) throws -> [Pick] {
         let shape = array.shape.map(\.intValue)
         let strides = array.strides.map(\.intValue)
@@ -645,7 +736,8 @@ final class CohereV2CoreMLNetwork: CohereV2Network {
             throw CohereV2Error.predictionFailed("banned token \(banned.token) is outside the vocabulary")
         }
         let rowStride = strides[strides.count - 2]
-        var shifted = scored ? [Float](repeating: 0, count: count) : []
+        let scoreLimit = scoredTo ?? rows
+        var shifted: [Float] = []
         return array.withUnsafeMutableBufferPointer(ofType: Float.self) { pointer, _ in
             (0..<rows).map { row in
                 let logits = pointer.baseAddress! + row * rowStride
@@ -655,7 +747,15 @@ final class CohereV2CoreMLNetwork: CohereV2Network {
                 var best: Float = 0
                 var index: vDSP_Length = 0
                 vDSP_maxvi(logits, 1, &best, &index, vDSP_Length(count))
-                guard scored, row >= scoredFrom else { return Pick(token: Int(index), logProb: 0) }
+                let token = Int(index)
+                guard scored, row >= scoredFrom, row < scoreLimit,
+                    scoreOnlyIfToken == nil || token == scoreOnlyIfToken
+                else {
+                    return Pick(token: token, logProb: 0)
+                }
+                if shifted.isEmpty {
+                    shifted = [Float](repeating: 0, count: count)
+                }
                 var negativeBest = -best
                 var sum: Float = 0
                 shifted.withUnsafeMutableBufferPointer { values in
@@ -664,7 +764,7 @@ final class CohereV2CoreMLNetwork: CohereV2Network {
                     vvexpf(values.baseAddress!, values.baseAddress!, &length)
                     vDSP_sve(values.baseAddress!, 1, &sum, vDSP_Length(count))
                 }
-                return Pick(token: Int(index), logProb: -log(sum))
+                return Pick(token: token, logProb: -log(sum))
             }
         }
     }

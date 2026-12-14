@@ -47,6 +47,9 @@ struct CohereV2DecodeOptions: Equatable {
     var maxTokens: Int? = nil
     /// Fill `CohereV2Decoded.logProbs`.
     var scored = false
+    /// When `scored` is true, only compute the log-probability for the first generated token (and only if
+    /// needed for the no-speech check), avoiding per-token full-vocab softmax on CPU.
+    var scoreFirstTokenOnly = false
 }
 
 /// The model answers "no speech" with the decoder start token at the first generated position. Real speech sometimes
@@ -124,12 +127,21 @@ protocol CohereV2Network: AnyObject {
     /// One encoded window, owned by the engine.
     associatedtype Encoded
 
+    /// Optional direct PCM-to-encoder fast path (e.g. GPU mel + encoder in one command buffer).
+    /// Returns `nil` to fall back to the shared CPU `CohereV2FeatureExtractor`.
+    func encode(
+        samples: [Float], timed: Bool, timings: inout CohereV2WindowTranscript.Timings
+    ) throws -> (encoded: Encoded, validFrames: Int)?
+
     /// Encoder and cross-attention keys and values of one window. `features` are the shared normalized log-mel
     /// (`features.validFrames > 1`). With `timed`, keeps what `timingHeads` needs. Fills `timings.encoder` and
     /// `timings.crossKV` (and may add to `timings.features` for input copies).
     func encode(
         _ features: CohereV2FeatureExtractor.Features, timed: Bool, timings: inout CohereV2WindowTranscript.Timings
     ) throws -> Encoded
+
+    /// Optional post-decode timing adjustment for pipelined async encoders.
+    func finalizeTimings(_ window: Encoded, timings: inout CohereV2WindowTranscript.Timings)
 
     func validEncoderFrames(_ window: Encoded) -> Int
 
@@ -149,6 +161,10 @@ protocol CohereV2Network: AnyObject {
 extension CohereV2Network {
     var supportsPreviewReuse: Bool { false }
     func isCurrent(_ window: Encoded) -> Bool { false }
+    func encode(
+        samples: [Float], timed: Bool, timings: inout CohereV2WindowTranscript.Timings
+    ) throws -> (encoded: Encoded, validFrames: Int)? { nil }
+    func finalizeTimings(_ window: Encoded, timings: inout CohereV2WindowTranscript.Timings) {}
 }
 
 /// Kept by a single actor-owned stream. The closure holds only a window handle and its tokens, never PCM.
@@ -253,24 +269,44 @@ final class CohereV2WindowRunner<Network: CohereV2Network>: CohereV2WindowRunnin
             return now.timeIntervalSince(clock)
         }
         let endSample = startSample + samples.count
-        let features = self.featureExtractor.features(samples: samples)
-        guard features.validFrames > 1 else {
+        let expectedValidFrames = samples.count / manifest.mel.hopLength
+        guard expectedValidFrames > 1 else {
             timings.features = lap()
             return CohereV2Preview(
                 window: CohereV2WindowTranscript(
                     startSample: startSample, endSample: endSample, tokens: [], text: "", capped: false, words: [],
                     wordTimes: [], alignmentError: nil, speechFrameCenters: [], timings: timings))
         }
-        timings.features = lap()
-        let encoded = try self.network.encode(features, timed: timed || preview, timings: &timings)
-        _ = lap()
-        var generated = try self.network.decode(encoded, prompt: prompt, draft: draft, options: .init(scored: true))
+        let encoded: Network.Encoded
+        let frames: Int
+        if let direct = try self.network.encode(samples: samples, timed: timed || preview, timings: &timings) {
+            encoded = direct.encoded
+            frames = direct.validFrames
+            timings.features = 0
+            _ = lap()
+        } else {
+            let features = self.featureExtractor.features(samples: samples)
+            guard features.validFrames > 1 else {
+                timings.features = lap()
+                return CohereV2Preview(
+                    window: CohereV2WindowTranscript(
+                        startSample: startSample, endSample: endSample, tokens: [], text: "", capped: false, words: [],
+                        wordTimes: [], alignmentError: nil, speechFrameCenters: [], timings: timings))
+            }
+            timings.features = lap()
+            encoded = try self.network.encode(features, timed: timed || preview, timings: &timings)
+            frames = features.validFrames
+            _ = lap()
+        }
+        var generated = try self.network.decode(
+            encoded, prompt: prompt, draft: draft, options: .init(scored: true, scoreFirstTokenOnly: true))
         if generated.tokens.first == prompt[0], self.vocabulary.text(of: generated.tokens).isEmpty {
             generated = try CohereV2NoSpeechCheck.check(generated, draft: draft) { draft, options in
                 try self.network.decode(encoded, prompt: prompt, draft: draft, options: options)
             }
         }
         timings.decoder = lap()
+        self.network.finalizeTimings(encoded, timings: &timings)
         timings.decoderSteps = generated.steps
 
         let text = self.vocabulary.text(of: generated.tokens)
@@ -278,7 +314,6 @@ final class CohereV2WindowRunner<Network: CohereV2Network>: CohereV2WindowRunnin
             startSample: startSample, endSample: endSample, tokens: generated.tokens, text: text,
             capped: generated.capped, words: [], wordTimes: [], alignmentError: nil, speechFrameCenters: [],
             timings: timings)
-        let frames = features.validFrames
         if preview {
             return CohereV2Preview(window: window) { [self] in
                 guard self.network.isCurrent(encoded) else { return nil }

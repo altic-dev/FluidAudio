@@ -20,9 +20,12 @@ public final class CohereV2FeatureExtractor {
     private let mel: CohereV2Manifest.Mel
     private let filtersByBin: [Float]
     private let window: [Float]
+    private let windowOffset: Int
     /// `n_fft / 2 + 1` frequency bins.
     private let bins: Int
-    private let dft: vDSP.DiscreteFourierTransform<Float>
+    private let fftSetup: FFTSetup?
+    private let log2n: vDSP_Length
+    private let dft: vDSP.DiscreteFourierTransform<Float>?
 
     public init(mel: CohereV2Manifest.Mel, filters: [Float]) throws {
         self.mel = mel
@@ -44,8 +47,28 @@ public final class CohereV2FeatureExtractor {
             window[offset + n] = Float(0.5 - 0.5 * cos(2 * Double.pi * Double(n) / Double(mel.winLength - 1)))
         }
         self.window = window
-        self.dft = try vDSP.DiscreteFourierTransform(
-            previous: nil, count: mel.nFFT, direction: .forward, transformType: .complexComplex, ofType: Float.self)
+        self.windowOffset = offset
+        if mel.nFFT >= 8, (mel.nFFT & (mel.nFFT - 1)) == 0 {
+            let log2n = vDSP_Length(mel.nFFT.trailingZeroBitCount)
+            self.log2n = log2n
+            self.fftSetup = vDSP_create_fftsetup(log2n, FFTRadix(kFFTRadix2))
+            self.dft = self.fftSetup == nil
+                ? try vDSP.DiscreteFourierTransform(
+                    previous: nil, count: mel.nFFT, direction: .forward, transformType: .complexComplex,
+                    ofType: Float.self)
+                : nil
+        } else {
+            self.log2n = 0
+            self.fftSetup = nil
+            self.dft = try vDSP.DiscreteFourierTransform(
+                previous: nil, count: mel.nFFT, direction: .forward, transformType: .complexComplex, ofType: Float.self)
+        }
+    }
+
+    deinit {
+        if let fftSetup = self.fftSetup {
+            vDSP_destroy_fftsetup(fftSetup)
+        }
     }
 
     public static func loadFilters(from url: URL) throws -> [Float] {
@@ -74,35 +97,102 @@ public final class CohereV2FeatureExtractor {
                 }
             }
         }
-        let guardValue = Float(self.mel.logGuard)
-        for i in 0..<melValues.count {
-            melValues[i] = logf(melValues[i] + guardValue)
+        var guardValue = Float(self.mel.logGuard)
+        var elementCount = Int32(melValues.count)
+        melValues.withUnsafeMutableBufferPointer { buf in
+            let ptr = buf.baseAddress!
+            vDSP_vsadd(ptr, 1, &guardValue, ptr, 1, vDSP_Length(buf.count))
+            vvlogf(ptr, ptr, &elementCount)
         }
         self.normalize(&melValues, frames: frames, validFrames: validFrames)
         return Features(values: melValues, frames: frames, validFrames: validFrames, mels: self.mel.mels)
     }
 
     private func signal(_ samples: [Float]) -> [Float] {
-        var out = samples
+        let count = samples.count
+        guard count > 0 else { return [] }
+        var base: [Float]
         if self.mel.dither > 0 {
-            let noise = TorchCpuRandom.randn(count: samples.count, seed: UInt64(samples.count))
-            for i in 0..<out.count {
-                out[i] += self.mel.dither * noise[i]
-            }
+            let noise = TorchCpuRandom.randn(count: count, seed: UInt64(count))
+            base = [Float](repeating: 0, count: count)
+            var dither = self.mel.dither
+            vDSP_vsma(noise, 1, &dither, samples, 1, &base, 1, vDSP_Length(count))
+        } else {
+            base = samples
         }
-        if self.mel.preemphasis != 0, out.count > 1 {
-            for i in stride(from: out.count - 1, to: 0, by: -1) {
-                out[i] = out[i] - self.mel.preemphasis * out[i - 1]
+        if self.mel.preemphasis != 0, count > 1 {
+            var out = [Float](repeating: 0, count: count)
+            var negPre = -self.mel.preemphasis
+            base.withUnsafeBufferPointer { src in
+                out.withUnsafeMutableBufferPointer { dst in
+                    dst[0] = src[0]
+                    vDSP_vsma(
+                        src.baseAddress!, 1, &negPre, src.baseAddress! + 1, 1, dst.baseAddress! + 1, 1,
+                        vDSP_Length(count - 1))
+                }
             }
+            return out
         }
-        return out
+        return base
     }
 
-    /// `[frames, bins]` row-major, `|STFT|^2` as the reference computes it (`sqrt(re^2 + im^2)`, then squared).
+    /// `[frames, bins]` row-major, `|STFT|^2`. Uses radix-2 real FFT (`vDSP_fft_zrip`) when `nFFT` is a power of two.
     private func powerSpectrogram(_ signal: [Float], frames: Int) -> [Float] {
         let nFFT = self.mel.nFFT
         let half = nFFT / 2
         var power = [Float](repeating: 0, count: frames * self.bins)
+        if let fftSetup = self.fftSetup {
+            var windowed = [Float](repeating: 0, count: nFFT)
+            var splitReal = [Float](repeating: 0, count: half)
+            var splitImag = [Float](repeating: 0, count: half)
+            let winStart = self.windowOffset
+            let winEnd = self.windowOffset + self.mel.winLength
+            let hop = self.mel.hopLength
+            let bins = self.bins
+            var quarter: Float = 0.25
+            signal.withUnsafeBufferPointer { sigBuf in
+                self.window.withUnsafeBufferPointer { winBuf in
+                    windowed.withUnsafeMutableBufferPointer { frameBuf in
+                        splitReal.withUnsafeMutableBufferPointer { realBuf in
+                            splitImag.withUnsafeMutableBufferPointer { imagBuf in
+                                power.withUnsafeMutableBufferPointer { powerBuf in
+                                    let sigBase = sigBuf.baseAddress!
+                                    let winBase = winBuf.baseAddress!
+                                    let frameBase = frameBuf.baseAddress!
+                                    let powerBase = powerBuf.baseAddress!
+                                    var split = DSPSplitComplex(
+                                        realp: realBuf.baseAddress!, imagp: imagBuf.baseAddress!)
+                                    for frame in 0..<frames {
+                                        let start = frame * hop - half
+                                        memset(frameBase, 0, nFFT * MemoryLayout<Float>.stride)
+                                        let nLo = max(winStart, -start)
+                                        let nHi = min(winEnd, sigBuf.count - start)
+                                        if nLo < nHi {
+                                            vDSP_vmul(
+                                                sigBase + start + nLo, 1, winBase + nLo, 1, frameBase + nLo, 1,
+                                                vDSP_Length(nHi - nLo))
+                                        }
+                                        frameBase.withMemoryRebound(to: DSPComplex.self, capacity: half) { complex in
+                                            vDSP_ctoz(complex, 2, &split, 1, vDSP_Length(half))
+                                        }
+                                        vDSP_fft_zrip(fftSetup, &split, 1, self.log2n, FFTDirection(FFT_FORWARD))
+                                        let row = powerBase + frame * bins
+                                        let dc = realBuf[0]
+                                        let nyq = imagBuf[0]
+                                        vDSP_zvmags(&split, 1, row, 1, vDSP_Length(half))
+                                        vDSP_vsmul(row, 1, &quarter, row, 1, vDSP_Length(half))
+                                        row[0] = 0.25 * dc * dc
+                                        row[half] = 0.25 * nyq * nyq
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return power
+        }
+        guard let dft = self.dft else { return power }
         var real = [Float](repeating: 0, count: nFFT)
         let imaginary = [Float](repeating: 0, count: nFFT)
         var outReal = [Float](repeating: 0, count: nFFT)
@@ -113,7 +203,7 @@ public final class CohereV2FeatureExtractor {
                 let index = center - half + n
                 real[n] = (index >= 0 && index < signal.count) ? signal[index] * self.window[n] : 0
             }
-            self.dft.transform(
+            dft.transform(
                 inputReal: real, inputImaginary: imaginary, outputReal: &outReal, outputImaginary: &outImaginary)
             let row = frame * self.bins
             for k in 0..<self.bins {
@@ -129,28 +219,43 @@ public final class CohereV2FeatureExtractor {
         let epsilon = self.mel.normalizeEpsilon
         // Traverse contiguous mel bins, preserving the summation order within each bin.
         var means = [Double](repeating: 0, count: mels)
-        var scales = means
-        for t in 0..<validFrames {
-            let row = t * mels
-            for m in 0..<mels { means[m] += Double(values[row + m]) }
-        }
-        for m in 0..<mels { means[m] /= Double(validFrames) }
-        for t in 0..<validFrames {
-            let row = t * mels
-            for m in 0..<mels {
-                let d = Double(values[row + m]) - means[m]
-                scales[m] += d * d
+        var scales = [Double](repeating: 0, count: mels)
+        values.withUnsafeMutableBufferPointer { valBuf in
+            means.withUnsafeMutableBufferPointer { meanBuf in
+                scales.withUnsafeMutableBufferPointer { scaleBuf in
+                    let v = valBuf.baseAddress!
+                    let mu = meanBuf.baseAddress!
+                    let sc = scaleBuf.baseAddress!
+                    for t in 0..<validFrames {
+                        let row = v + t * mels
+                        for m in 0..<mels { mu[m] += Double(row[m]) }
+                    }
+                    let invN = 1.0 / Double(validFrames)
+                    for m in 0..<mels { mu[m] *= invN }
+                    for t in 0..<validFrames {
+                        let row = v + t * mels
+                        for m in 0..<mels {
+                            let d = Double(row[m]) - mu[m]
+                            sc[m] += d * d
+                        }
+                    }
+                    let invNm1 = 1.0 / Double(validFrames - 1)
+                    for m in 0..<mels {
+                        sc[m] = 1.0 / ((sc[m] * invNm1).squareRoot() + epsilon)
+                    }
+                    for t in 0..<validFrames {
+                        let row = v + t * mels
+                        for m in 0..<mels {
+                            row[m] = Float((Double(row[m]) - mu[m]) * sc[m])
+                        }
+                    }
+                    let padStart = validFrames * mels
+                    let padCount = frames * mels - padStart
+                    if padCount > 0 {
+                        memset(v + padStart, 0, padCount * MemoryLayout<Float>.stride)
+                    }
+                }
             }
         }
-        for m in 0..<mels {
-            scales[m] = 1 / ((scales[m] / Double(validFrames - 1)).squareRoot() + epsilon)
-        }
-        for t in 0..<validFrames {
-            let row = t * mels
-            for m in 0..<mels {
-                values[row + m] = Float((Double(values[row + m]) - means[m]) * scales[m])
-            }
-        }
-        for i in (validFrames * mels)..<(frames * mels) { values[i] = 0 }
     }
 }

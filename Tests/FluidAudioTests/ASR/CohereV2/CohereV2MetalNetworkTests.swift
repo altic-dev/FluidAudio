@@ -32,13 +32,15 @@ final class CohereV2MetalNetworkTests: XCTestCase {
     }
 
     private func summary(
-        eos: Int = 3, vocab: Int = 16384, prompt: [Int] = [13764, 7, 4, 5, 221, 62], heads: Bool = true
+        eos: Int = 3, vocab: Int = 16384, prompt: [Int] = [13764, 7, 4, 5, 221, 62], heads: Bool = true,
+        melPreemphasis: Double = 0.97, melLogGuard: Double = 5.960464477539063e-08, melNormEps: Double = 1e-05
     ) -> CohereMetalModelSummary {
         CohereMetalModelSummary(
             encoderLayers: 24, encoderDim: 768, decoderLayers: 4, decoderDim: 1024, decoderHeads: 8, decoderKVHeads: 4,
             decoderHeadDim: 128, vocabSize: vocab, eos: eos, prompts: ["en": ["verbatim": prompt]],
             timestampLayer: heads ? 8 : nil, boundaryLayer: heads ? 18 : nil, ctcClasses: heads ? 14965 : nil,
-            blank: heads ? 14964 : nil)
+            blank: heads ? 14964 : nil,
+            melPreemphasis: melPreemphasis, melLogGuard: melLogGuard, melNormEps: melNormEps)
     }
 
     func testQ8DecoderRowCountPreservesTheHeadAndOtherHardware() {
@@ -90,5 +92,15 @@ final class CohereV2MetalNetworkTests: XCTestCase {
             CohereV2Manifest.self,
             from: Data(self.manifestJSON.replacingOccurrences(of: #""mels": 128"#, with: #""mels": 80"#).utf8))
         XCTAssertThrowsError(try CohereV2MetalNetwork.checkHost(eightyMels))
+    }
+
+    func testDifferentMelParametersFail() throws {
+        let manifest = try self.manifest()
+        XCTAssertThrowsError(
+            try CohereV2MetalNetwork.check(self.summary(melPreemphasis: 0.95), against: manifest, timing: true))
+        XCTAssertThrowsError(
+            try CohereV2MetalNetwork.check(self.summary(melLogGuard: 1e-6), against: manifest, timing: true))
+        XCTAssertThrowsError(
+            try CohereV2MetalNetwork.check(self.summary(melNormEps: 1e-4), against: manifest, timing: true))
     }
 }
