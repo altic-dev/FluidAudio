@@ -160,7 +160,7 @@ as a running softmax sum); they agree with Cohere's fp32 reference to about 0.05
 | Very short retry windows (T < 2) on Metal | Tested; same empty-window rule as Core ML |
 | Builds break on CI (Xcode 16 SDK has no Metal 4 symbols) | Metal 4 code inside `#if compiler(>=6.2)`; older SDKs build a stub that reports Metal unavailable |
 | Builds break for macOS 14 / iOS 17 users | Separate internal target, every type `@available(macOS 15, iOS 18, *)`, Metal 4 paths behind `#available(macOS 26, iOS 26, *)` |
-| Older GPUs (M1/M2) on macOS 26 | Load checks the GPU family the kernels need; otherwise Core ML |
+| Older GPUs on macOS 26 (iPhones and iPads below A17) | Load checks the GPU family the kernels need; otherwise Core ML |
 | Crash instead of fallback | No force unwraps or `fatalError` in the port; every Metal allocation, library and pipeline failure throws |
 | Shader compile at first load blocks the UI | Load runs off the main actor, reports progress, checks cancellation |
 | A load finishing after `unload` reinstalls an engine | Load generation check; regression test |

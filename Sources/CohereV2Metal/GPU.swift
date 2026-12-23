@@ -6,8 +6,8 @@ import Metal
 
 /// Hardware tier used to select Apple Silicon GEMM tile sizes and Split-K configurations.
 public enum GPUProfile: String, CaseIterable {
-    case apple9Compact = "apple9-compact"  // M3 / M3 Pro / M4 / M4 Pro / A17 / A18 (<= 24 GPU cores)
-    case apple9Wide = "apple9-wide"  // M3 Max / M3 Ultra / M4 Max (>= 32 GPU cores)
+    case apple9Compact = "apple9-compact"  // M1-M4 base and Pro, A17, A18 (<= 24 GPU cores)
+    case apple9Wide = "apple9-wide"  // M1-M4 Max and Ultra with >= 32 GPU cores
     case apple10Compact = "apple10-compact"  // M5 / M5 Pro / A19+ (<= 24 GPU cores, GPU Neural Accelerators)
     case apple10Wide = "apple10-wide"  // M5 Max / M5 Ultra (>= 32 GPU cores, GPU Neural Accelerators)
 
@@ -80,13 +80,22 @@ public final class GPU {
         let detected = GPUProfile.detect(device: device)
         self.profile = detected.profile
         self.gpuCoreCount = detected.coreCount
-        // The kernels' tile choices and Metal 4 tensor ops are tuned and tested on Apple9 GPUs (M3, A17) and later.
-        guard device.supportsFamily(.apple9) else { throw EngineError.unsupportedGPU(device.name) }
+        // The tile choices are tuned on Apple9 (M3, A17) and later; M1 and M2 Macs use the Apple9 tables.
+        guard device.supportsFamily(Self.minimumFamily) else { throw EngineError.unsupportedGPU(device.name) }
         guard let url = KernelSource.url(named: "Kernels") else {
             throw EngineError.missingKernels
         }
         let options = try Self.metal4Options()
         library = try device.makeLibrary(source: String(contentsOf: url, encoding: .utf8), options: options)
+    }
+
+    /// The oldest GPU the engine accepts: M1 on the Mac. iPhones and iPads below A17 are untested.
+    static var minimumFamily: MTLGPUFamily {
+        #if os(macOS)
+        .apple7
+        #else
+        .apple9
+        #endif
     }
 
     /// Compile options for the kernels, which use Metal 4's tensor ops.
@@ -157,7 +166,7 @@ public enum EngineError: LocalizedError {
         case .missingKernels: "Kernels.metal is missing from the bundle"
         case .missingModel(let path): "No exported model at \(path) (run tools/export.py)"
         case .outOfGPUMemory(let bytes): "Could not allocate \(bytes) bytes of GPU memory"
-        case .unsupportedGPU(let name): "Cohere on Metal needs an Apple M3, A17 or later GPU, not \(name)"
+        case .unsupportedGPU(let name): "Cohere on Metal needs an M1 Mac or A17 iPhone or later, not \(name)"
         case .badModel(let why): "Exported model is not usable: \(why)"
         }
     }
